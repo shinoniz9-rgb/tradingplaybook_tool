@@ -92,13 +92,6 @@
     bindSwipeEvents();
 
     try {
-      // Xóa sạch toàn bộ dữ liệu cũ theo yêu cầu người dùng để bắt đầu đồng bộ Firebase mới
-      const RESET_FLAG = 'tp_reset_firebase_sync_2026';
-      if (!localStorage.getItem(RESET_FLAG)) {
-        await window.playbookDB.clearAll();
-        localStorage.setItem(RESET_FLAG, 'true');
-      }
-
       // Khởi tạo Cloud Sync Engine
       if (window.cloudSync) {
         await window.cloudSync.init(async () => {
@@ -216,6 +209,10 @@
       const pairClass = (item.pair || '').toLowerCase();
       const posClass = (item.position || '').toLowerCase();
 
+      // Timeframe sequence (escape để an toàn)
+      const tfSeqSafe = escapeHtml(tfSeq);
+      const dateStrSafe = escapeHtml(dateStr);
+
       // Mini 4-Quadrant Preview
       const img1 = item.frames?.f1?.image || '';
       const img2 = item.frames?.f2?.image || '';
@@ -231,7 +228,7 @@
 
         <h3 class="card-title-text">${escapeHtml(item.title || 'Mô hình không tên')}</h3>
 
-        <div class="card-tf-sequence">${tfSeq}</div>
+        <div class="card-tf-sequence">${tfSeqSafe}</div>
 
         <div class="card-mini-preview">
           <div class="mini-preview-cell">
@@ -249,7 +246,7 @@
         </div>
 
         <div class="card-footer">
-          <span class="card-date">${dateStr}</span>
+          <span class="card-date">${dateStrSafe}</span>
           <div class="card-actions-row">
             <button class="btn-card-action btn-card-view" data-id="${item.id}" type="button">Chi tiết</button>
             <button class="btn-card-action btn-card-edit" data-id="${item.id}" type="button">Sửa</button>
@@ -829,11 +826,15 @@
   function bindEditorEvents() {
     editorForm.addEventListener('submit', handleEditorSubmit);
     btnEditorCancel.addEventListener('click', () => {
-      if (currentDetailPlaybook) showView('detail');
+      // Nếu đang chỉnh sửa một mẫu có sẵn -> quay lại detail
+      // Nếu đang tạo mới (editId trống) -> quay lại list
+      const isEditing = editId && editId.value;
+      if (isEditing && currentDetailPlaybook) showView('detail');
       else showView('list');
     });
     btnEditorCancelBottom.addEventListener('click', () => {
-      if (currentDetailPlaybook) showView('detail');
+      const isEditing = editId && editId.value;
+      if (isEditing && currentDetailPlaybook) showView('detail');
       else showView('list');
     });
 
@@ -1090,15 +1091,17 @@
       try {
         const jsonData = JSON.parse(event.target.result);
         const count = await window.playbookDB.importAll(jsonData, false);
-        if (window.cloudSync && Array.isArray(jsonData.data)) {
-          for (const item of jsonData.data) {
-            window.cloudSync.pushPlaybook(item);
-          }
-        }
         showToast(`Đã nhập thành công ${count} mô hình!`, 'success');
         inputImportFile.value = '';
         await loadAndRenderList();
         showView('list');
+
+        // Đẩy lên cloud theo batch tuần tự để tránh bị rate-limit Firebase
+        if (window.cloudSync && Array.isArray(jsonData.data)) {
+          for (const item of jsonData.data) {
+            await window.cloudSync.pushPlaybook(item);
+          }
+        }
       } catch (err) {
         console.error('Lỗi nạp file:', err);
         showToast('File sao lưu không hợp lệ', 'error');

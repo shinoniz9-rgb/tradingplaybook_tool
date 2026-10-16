@@ -73,7 +73,7 @@ class PlaybookDB {
     });
   }
 
-  async save(playbook) {
+  async save(playbook, preserveTimestamp = false) {
     const db = await this.open();
     return new Promise((resolve, reject) => {
       const transaction = db.transaction([STORE_NAME], 'readwrite');
@@ -84,7 +84,13 @@ class PlaybookDB {
         playbook.id = 'pb_' + now + '_' + Math.random().toString(36).substr(2, 5);
         playbook.createdAt = now;
       }
-      playbook.updatedAt = now;
+      // Chỉ gán updatedAt nếu không yêu cầu giữ nguyên timestamp gốc (ví dụ khi sync từ cloud)
+      if (!preserveTimestamp) {
+        playbook.updatedAt = now;
+      } else if (!playbook.updatedAt) {
+        // Fallback: nếu cloud record thiếu updatedAt thì vẫn đặt
+        playbook.updatedAt = now;
+      }
 
       const request = store.put(playbook);
 

@@ -97,9 +97,9 @@ class CloudSyncEngine {
           }
         }
 
-        // Lưu hoặc cập nhật các mục từ cloud
+        // Lưu hoặc cập nhật các mục từ cloud, giữ nguyên timestamp gốc
         for (const item of cloudItems) {
-          await window.playbookDB.save(item);
+          await window.playbookDB.save(item, true);
         }
       }
 
@@ -183,11 +183,24 @@ class CloudSyncEngine {
 
           if (payload.path === '/') {
             if (payload.data === null) {
+              // Cloud bị xóa sạch - xóa local an toàn
               await window.playbookDB.clearAll();
             } else if (typeof payload.data === 'object') {
-              await window.playbookDB.clearAll();
-              for (const item of Object.values(payload.data)) {
-                if (item && item.id) await window.playbookDB.save(item);
+              // Dùng chiến lược upsert: không clearAll() trước khi ghi
+              // Để tránh mất dữ liệu nếu lỗi xảy ra giữa chừng
+              const cloudItems = Object.values(payload.data).filter(p => p && p.id);
+              const cloudIds = new Set(cloudItems.map(p => p.id));
+              const localItems = await window.playbookDB.getAll();
+
+              // Xóa local items không còn tồn tại trên cloud
+              for (const local of localItems) {
+                if (!cloudIds.has(local.id)) {
+                  await window.playbookDB.delete(local.id);
+                }
+              }
+              // Upsert các items từ cloud, giữ nguyên timestamp gốc
+              for (const item of cloudItems) {
+                await window.playbookDB.save(item, true);
               }
             }
           } else {
@@ -196,12 +209,13 @@ class CloudSyncEngine {
               if (payload.data === null) {
                 await window.playbookDB.delete(id);
               } else if (payload.path === `/${id}`) {
-                await window.playbookDB.save(payload.data);
+                // Giữ timestamp gốc từ cloud
+                await window.playbookDB.save(payload.data, true);
               } else {
                 const itemRes = await fetch(`${FIREBASE_DB_URL}/${FIREBASE_COLLECTION}/${id}.json`);
                 if (itemRes.ok) {
                   const itemData = await itemRes.json();
-                  if (itemData) await window.playbookDB.save(itemData);
+                  if (itemData) await window.playbookDB.save(itemData, true);
                 }
               }
             }
