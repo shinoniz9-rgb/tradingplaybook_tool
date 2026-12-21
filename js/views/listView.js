@@ -223,6 +223,16 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
     container.appendChild(frag);
   }
 
+  let lastMetaFingerprint = null;
+
+  function computeMetaFingerprint(list) {
+    return list.map((m) => {
+      const f = m.frames || {};
+      const sig = FRAME_KEYS.map((k) => `${f[k]?.timeframe || ''}:${f[k]?.hasImage ? 1 : 0}:${(f[k]?.thumb || '').length}`).join(',');
+      return `${m.id}:${m.updatedAt || 0}:${m.title || ''}:${m.pair || ''}:${m.position || ''}:${m.outcome || ''}:${m.rr || ''}:${(m.tags || []).join(',')}:${sig}`;
+    }).join('|');
+  }
+
   function render() {
     updatePairOptions();
     const filtered = getFilteredAndSorted();
@@ -233,8 +243,17 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
     renderCards(filtered);
   }
 
-  async function refreshFromDB() {
-    state.playbooksMeta = await playbookDB.getAllMeta();
+  async function refreshFromDB({ force = false } = {}) {
+    const nextMeta = await playbookDB.getAllMeta();
+    const nextFp = computeMetaFingerprint(nextMeta);
+    state.playbooksMeta = nextMeta;
+
+    // Avoid tearing down & rebuilding identical DOM on back-swipe (prevents iOS Safari blank repaint)
+    if (!force && nextFp === lastMetaFingerprint && (container.children.length > 0 || nextMeta.length === 0)) {
+      return;
+    }
+
+    lastMetaFingerprint = nextFp;
     render();
   }
 

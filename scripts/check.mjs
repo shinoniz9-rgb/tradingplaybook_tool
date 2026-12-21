@@ -67,3 +67,4 @@ for (const rel of assetPaths) {
 console.log(`OK sw.js assets: ${assetPaths.length} paths verified`);
 
 console.log(`\nALL CHECKS PASSED (${jsFiles.length + 2} JS files).`);
+

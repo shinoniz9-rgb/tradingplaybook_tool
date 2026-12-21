@@ -11,7 +11,7 @@
 
 import { isSafeImageSrc } from '../ui/dom.js';
 
-export function createLightbox() {
+export function createLightbox({ onOpen = null, onClose = null } = {}) {
   const modal = document.getElementById('lightbox-modal');
   const stage = document.getElementById('lightbox-stage');
   const img = document.getElementById('lightbox-img');
@@ -134,13 +134,20 @@ export function createLightbox() {
     modal.classList.remove('hidden');
     document.body.style.overflow = 'hidden';
     btnClose.focus();
+    if (onOpen) onOpen();
   }
 
-  function close() {
+  function close({ fromPopstate = false, silent = false } = {}) {
+    const wasOpen = isOpen();
     modal.classList.add('hidden');
     img.removeAttribute('src');
     activePointers.clear();
+    lastPinchDist = 0;
+    img.classList.remove('dragging', 'zoomed');
     document.body.style.overflow = '';
+    if (wasOpen && !silent && onClose) {
+      onClose({ fromPopstate });
+    }
   }
 
   function stepFrame(delta) {
@@ -170,7 +177,9 @@ export function createLightbox() {
   // Pointer Events (Pan + Pinch Zoom + Double Tap)
   stage.addEventListener('pointerdown', (e) => {
     if (e.target.closest('button')) return;
-    stage.setPointerCapture(e.pointerId);
+    // Allow native iOS Safari left-edge back swipe when image is at 100%
+    if (scale <= 1.01 && e.pointerType === 'touch' && e.clientX <= 24) return;
+    try { stage.setPointerCapture(e.pointerId); } catch {}
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (activePointers.size === 1) {
@@ -217,6 +226,7 @@ export function createLightbox() {
   });
 
   const handlePointerEnd = (e) => {
+    const wasCancel = e.type === 'pointercancel';
     const wasSingle = activePointers.size === 1;
     activePointers.delete(e.pointerId);
     if (activePointers.size < 2) lastPinchDist = 0;
@@ -227,7 +237,7 @@ export function createLightbox() {
     }
     img.classList.remove('dragging');
 
-    if (wasSingle && movedDistance < 8) {
+    if (!wasCancel && wasSingle && movedDistance < 8) {
       // Double-tap / double-click zoom toggle
       const now = Date.now();
       if (now - lastTapTime > 0 && now - lastTapTime < 300) {

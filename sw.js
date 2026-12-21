@@ -5,7 +5,7 @@
  * - Never intercepts Firebase RTDB or cross-origin API requests
  */
 
-const CACHE_NAME = 'trading-playbook-v2.0.1';
+const CACHE_NAME = 'trading-playbook-v2.0.2';
 
 const APP_SHELL_ASSETS = [
   './',

@@ -749,8 +749,6 @@ html, body {
   flex-direction: column;
   gap: 10px;
   cursor: pointer;
-  content-visibility: auto;
-  contain-intrinsic-size: 330px;
   transition: transform var(--transition-fast), border-color var(--transition-fast), background-color var(--transition-fast);
 }
 

@@ -36,10 +36,29 @@ const btnActionClearAll = document.getElementById('btn-action-clear-all');
 
 let backfillingThumbs = false;
 let suppressHashGuard = false;
+let lightboxPushedHistory = false;
+let ignoringNextPopstate = false;
 let lastHash = window.location.hash || '#/';
 
 // Views
-const lightbox = createLightbox();
+const lightbox = createLightbox({
+  onOpen: () => {
+    if (!lightboxPushedHistory) {
+      history.pushState({ ...(history.state || {}), lightbox: true }, '', window.location.href);
+      lightboxPushedHistory = true;
+    }
+  },
+  onClose: ({ fromPopstate }) => {
+    if (!fromPopstate && lightboxPushedHistory) {
+      lightboxPushedHistory = false;
+      ignoringNextPopstate = true;
+      history.back();
+      setTimeout(() => { ignoringNextPopstate = false; }, 150);
+    } else {
+      lightboxPushedHistory = false;
+    }
+  }
+});
 
 const listView = createListView({
   onOpenDetail: (id) => navigate('detail', { id }),
@@ -84,6 +103,18 @@ function setActiveViewSection(viewName) {
 }
 
 async function navigate(viewName, { id = null, duplicateFrom = null, replace = false, fromHash = false } = {}) {
+  // Always close fullscreen lightbox & unlock scroll when navigating views (prevents frozen modal on iOS back-swipe)
+  if (lightbox.isOpen()) {
+    lightboxPushedHistory = false;
+    lightbox.close({ fromPopstate: true, silent: true });
+  }
+  document.body.style.overflow = '';
+
+  // Close stray confirm/settings modals if navigating via browser Back/Forward
+  if (fromHash) {
+    document.querySelectorAll('.modal-backdrop').forEach((el) => el.remove());
+  }
+
   // Guard unsaved editor edits
   if (state.view === 'editor' && state.editorDirty && (viewName !== 'editor' || id !== state.editingId)) {
     const ok = await editorView.confirmDiscardIfDirty();
@@ -109,10 +140,22 @@ async function navigate(viewName, { id = null, duplicateFrom = null, replace = f
 
   if (viewName === 'list') {
     setActiveViewSection('list');
-    await listView.refreshFromDB();
+    const targetScrollY = state.listScrollY || 0;
+    // Restore scroll synchronously AND reinforce next frame (with scrollRestoration='manual')
+    window.scrollTo({ top: targetScrollY, behavior: 'auto' });
+    void viewList.offsetHeight;
     if (!fromHash) setHash('list', null, replace);
     lastHash = window.location.hash || '#/';
-    requestAnimationFrame(() => window.scrollTo({ top: state.listScrollY || 0, behavior: 'auto' }));
+    await listView.refreshFromDB();
+    void viewList.offsetHeight;
+    if (window.scrollY !== targetScrollY) {
+      window.scrollTo({ top: targetScrollY, behavior: 'auto' });
+    }
+    requestAnimationFrame(() => {
+      if (state.view === 'list' && Math.abs(window.scrollY - targetScrollY) > 2) {
+        window.scrollTo({ top: targetScrollY, behavior: 'auto' });
+      }
+    });
   } else if (viewName === 'detail') {
     // Switch section VISIBLE FIRST so layout & scrollIntoView/scrollTo work accurately!
     setActiveViewSection('detail');
@@ -404,7 +447,19 @@ function bindHeaderAndShortcuts() {
 
   // Hash routing (Back/Forward & iOS edge swipe)
   window.addEventListener('popstate', () => {
+    if (ignoringNextPopstate) {
+      ignoringNextPopstate = false;
+      return;
+    }
     if (suppressHashGuard) return;
+
+    // First Back swipe while Lightbox is open closes ONLY the fullscreen image cleanly
+    if (lightbox.isOpen()) {
+      lightboxPushedHistory = false;
+      lightbox.close({ fromPopstate: true });
+      return;
+    }
+
     const route = parseHashRoute();
     navigate(route.view, { id: route.id, fromHash: true });
   });
@@ -435,6 +490,9 @@ function registerServiceWorker() {
 }
 
 async function boot() {
+  if ('scrollRestoration' in history) {
+    history.scrollRestoration = 'manual';
+  }
   bindHeaderAndShortcuts();
 
   try {
