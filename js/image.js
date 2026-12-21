@@ -183,3 +183,4 @@ export async function generateThumbnail(dataUrl) {
     loaded.cleanup();
   }
 }
+

@@ -49,3 +49,4 @@ export function setHash(view, id = null, replace = false) {
     history.pushState(null, '', target);
   }
 }
+

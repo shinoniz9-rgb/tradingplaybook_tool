@@ -412,7 +412,23 @@ function bindHeaderAndShortcuts() {
 
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-    navigator.serviceWorker.register('./sw.js').catch((err) => {
+    let notifiedUpdate = false;
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      reg.addEventListener('updatefound', () => {
+        const newWorker = reg.installing;
+        if (!newWorker) return;
+        newWorker.addEventListener('statechange', () => {
+          if (newWorker.state === 'installed' && navigator.serviceWorker.controller && !notifiedUpdate) {
+            notifiedUpdate = true;
+            showToast('Đã có phiên bản mới của Playbook', 'info', {
+              duration: 12000,
+              actionLabel: 'Tải lại',
+              onAction: () => window.location.reload()
+            });
+          }
+        });
+      });
+    }).catch((err) => {
       console.warn('Service Worker đăng ký thất bại:', err);
     });
   }
@@ -463,3 +479,4 @@ async function boot() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+

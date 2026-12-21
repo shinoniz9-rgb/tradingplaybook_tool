@@ -20,6 +20,7 @@ const DEFAULT_FIREBASE_URL = 'https://aihoctap-4722c-default-rtdb.asia-southeast
 const PATH_PLAYBOOKS = 'tradingplaybook/playbooks';
 const PATH_META = 'tradingplaybook/meta';
 const PATH_TOMBSTONES = 'tradingplaybook/tombstones';
+const PATH_RESET_AT = 'tradingplaybook/resetAt';
 
 function stripThumbForSafeSize(meta) {
   // Keep thumbnails compact in RTDB meta; if somehow a full legacy image ended up inside thumb, drop it.
@@ -47,14 +48,23 @@ class CloudSyncEngine {
     this.sseMode = 'meta'; // 'meta' | 'none'
     this.ignoreInitialSseRoot = false;
     this.syncPromise = null;
+    this._serialQueue = Promise.resolve();
     this.metaSupported = true;
     this.tombstonesSupported = true;
+    this.resetAtSupported = true;
     this.status = 'idle'; // 'synced' | 'syncing' | 'error' | 'offline' | 'pending'
     this.onDataChange = null;
     this.onStatusChange = null;
     this.inFlightImageLoads = new Map();
     this.lifecycleBound = false;
     this.lastSyncAt = 0;
+  }
+
+  // Serial mutex shared by BOTH syncAll() and notifyLocalMutation() so Undo/Delete/Edit never race.
+  enqueueTask(fn) {
+    const run = this._serialQueue.then(() => fn(), () => fn());
+    this._serialQueue = run.catch(() => {});
+    return run;
   }
 
   buildUrl(path, params = {}) {
@@ -93,6 +103,7 @@ class CloudSyncEngine {
     this.authToken = String(authToken || '').trim();
     this.metaSupported = true;
     this.tombstonesSupported = true;
+    this.resetAtSupported = true;
     this.closeRealtimeListener();
     const res = await this.syncAll({ forceFullCheck: true });
     this.initRealtimeListener();
@@ -196,6 +207,7 @@ class CloudSyncEngine {
     // Handle clear-all first if queued
     const clearEntry = outbox.find((x) => x.id === CLEAR_ALL_OUTBOX_ID);
     if (clearEntry) {
+      const clearAt = Number(clearEntry.updatedAt) || Date.now();
       await this.fetchJson(PATH_PLAYBOOKS, { method: 'DELETE' });
       if (this.metaSupported) {
         try { await this.fetchJson(PATH_META, { method: 'DELETE' }); } catch (e) { this.handleOptionalRuleError(e, 'meta'); }
@@ -203,7 +215,19 @@ class CloudSyncEngine {
       if (this.tombstonesSupported) {
         try { await this.fetchJson(PATH_TOMBSTONES, { method: 'DELETE' }); } catch (e) { this.handleOptionalRuleError(e, 'tombstones'); }
       }
-      await playbookDB.removeOutboxItem(CLEAR_ALL_OUTBOX_ID);
+      if (this.resetAtSupported) {
+        try {
+          await this.fetchJson(PATH_RESET_AT, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(clearAt)
+          });
+        } catch (e) {
+          this.handleOptionalRuleError(e, 'resetAt');
+        }
+      }
+      await playbookDB.setSetting('last_reset_at', clearAt);
+      await playbookDB.removeOutboxItemIfMatch(CLEAR_ALL_OUTBOX_ID, clearEntry.op, clearEntry.updatedAt);
       return { flushed: 1, remaining: 0, cleared: true };
     }
 
@@ -212,14 +236,28 @@ class CloudSyncEngine {
 
     for (const entry of outbox) {
       try {
-        if (entry.op === 'delete') {
-          await this.pushDeleteNow(entry.id, entry.updatedAt || Date.now());
-          await playbookDB.removeOutboxItem(entry.id);
+        // Re-read entry right before pushing in case user hit Undo or edited again
+        const freshEntry = await playbookDB.getOutboxItem(entry.id);
+        if (!freshEntry) continue;
+
+        if (freshEntry.op === 'delete') {
+          await this.pushDeleteNow(freshEntry.id, freshEntry.updatedAt || Date.now());
+          await playbookDB.removeOutboxItemIfMatch(freshEntry.id, freshEntry.op, freshEntry.updatedAt);
           flushed++;
-        } else if (entry.op === 'upsert') {
-          const full = await playbookDB.getFullById(entry.id);
+        } else if (freshEntry.op === 'patch') {
+          const full = await playbookDB.getFullById(freshEntry.id);
           if (!full) {
-            await playbookDB.removeOutboxItem(entry.id);
+            await playbookDB.removeOutboxItemIfMatch(freshEntry.id, freshEntry.op, freshEntry.updatedAt);
+            continue;
+          }
+          await this.pushPartialUpdateNow(full, freshEntry.changedImageKeys || []);
+          await playbookDB.markSynced(freshEntry.id, Date.now());
+          await playbookDB.removeOutboxItemIfMatch(freshEntry.id, freshEntry.op, freshEntry.updatedAt);
+          flushed++;
+        } else if (freshEntry.op === 'upsert') {
+          const full = await playbookDB.getFullById(freshEntry.id);
+          if (!full) {
+            await playbookDB.removeOutboxItemIfMatch(freshEntry.id, freshEntry.op, freshEntry.updatedAt);
             continue;
           }
           // Skip pushing stale placeholder if full images haven't loaded yet
@@ -228,8 +266,8 @@ class CloudSyncEngine {
             continue;
           }
           await this.pushUpsertNow(full);
-          await playbookDB.markSynced(entry.id, Date.now());
-          await playbookDB.removeOutboxItem(entry.id);
+          await playbookDB.markSynced(freshEntry.id, Date.now());
+          await playbookDB.removeOutboxItemIfMatch(freshEntry.id, freshEntry.op, freshEntry.updatedAt);
           flushed++;
         }
       } catch (err) {
@@ -249,9 +287,66 @@ class CloudSyncEngine {
     if (err && (err.status === 401 || err.status === 403)) {
       if (kind === 'meta') this.metaSupported = false;
       if (kind === 'tombstones') this.tombstonesSupported = false;
+      if (kind === 'resetAt') this.resetAtSupported = false;
       return true;
     }
     return false;
+  }
+
+  async pushPartialUpdateNow(fullPlaybook, changedImageKeys = []) {
+    const id = sanitizeId(fullPlaybook.id);
+    if (!id) return;
+
+    const changedSet = new Set(changedImageKeys);
+    const metaBase = extractMetaFromFull(fullPlaybook);
+
+    // Multi-path PATCH so untouched remote frame images are NEVER overwritten with empty strings
+    const patchPayload = {
+      id,
+      title: fullPlaybook.title,
+      pair: fullPlaybook.pair,
+      position: fullPlaybook.position,
+      outcome: fullPlaybook.outcome,
+      rr: fullPlaybook.rr || '',
+      tags: Array.isArray(fullPlaybook.tags) ? fullPlaybook.tags : [],
+      updatedAt: fullPlaybook.updatedAt || Date.now()
+    };
+
+    for (const key of FRAME_KEYS) {
+      const src = fullPlaybook.frames?.[key] || {};
+      patchPayload[`frames/${key}/role`] = src.role || metaBase.frames[key].role;
+      patchPayload[`frames/${key}/timeframe`] = src.timeframe || metaBase.frames[key].timeframe;
+      patchPayload[`frames/${key}/note`] = src.note || '';
+      if (changedSet.has(key)) {
+        patchPayload[`frames/${key}/image`] = src.image || '';
+      }
+    }
+
+    await this.fetchJson(`${PATH_PLAYBOOKS}/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patchPayload)
+    }, {}, 25000);
+
+    if (this.metaSupported) {
+      try {
+        await this.fetchJson(`${PATH_META}/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(stripThumbForSafeSize(metaBase))
+        });
+      } catch (e) {
+        if (!this.handleOptionalRuleError(e, 'meta')) throw e;
+      }
+    }
+
+    if (this.tombstonesSupported) {
+      try {
+        await this.fetchJson(`${PATH_TOMBSTONES}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      } catch (e) {
+        this.handleOptionalRuleError(e, 'tombstones');
+      }
+    }
   }
 
   async pushUpsertNow(fullPlaybook) {
@@ -346,7 +441,7 @@ class CloudSyncEngine {
     }
   }
 
-  // Trigger immediate background push after a local mutation
+  // Trigger immediate background push after a local mutation (strictly serialized via _serialQueue)
   async notifyLocalMutation() {
     if (!navigator.onLine) {
       const outbox = await playbookDB.getOutbox();
@@ -354,39 +449,36 @@ class CloudSyncEngine {
       return { ok: false, offline: true, message: 'Đã lưu trên máy (chờ có mạng sẽ tự đồng bộ).' };
     }
 
-    // If a sync is already running, let it finish then flush again
-    if (this.syncPromise) {
-      try { await this.syncPromise; } catch {}
-    }
-
-    this.updateStatus('syncing', 'Đang lưu Cloud...');
-    try {
-      const { flushed, remaining } = await this.flushOutbox();
-      if (remaining > 0) {
-        this.updateStatus('pending', `Chờ đồng bộ (${remaining})`);
-        return { ok: false, message: `Còn ${remaining} thay đổi chưa đồng bộ lên Cloud.` };
+    return this.enqueueTask(async () => {
+      this.updateStatus('syncing', 'Đang lưu Cloud...');
+      try {
+        const { flushed, remaining } = await this.flushOutbox();
+        if (remaining > 0) {
+          this.updateStatus('pending', `Chờ đồng bộ (${remaining})`);
+          return { ok: false, message: `Còn ${remaining} thay đổi chưa đồng bộ lên Cloud.` };
+        }
+        this.lastSyncAt = Date.now();
+        await playbookDB.setSetting('last_sync_at', this.lastSyncAt);
+        this.updateStatus('synced', 'Đã đồng bộ');
+        return { ok: true, message: flushed > 0 ? 'Đã đồng bộ lên Cloud' : 'Đã đồng bộ' };
+      } catch (err) {
+        const isAuth = err && (err.status === 401 || err.status === 403);
+        this.updateStatus('error', isAuth ? 'Cần quyền Cloud' : 'Lỗi lưu Cloud');
+        return {
+          ok: false,
+          message: isAuth ? 'Firebase từ chối quyền ghi. Kiểm tra Auth Token trong Cài đặt.' : 'Chưa thể đồng bộ lên Cloud (đã lưu an toàn trên máy).'
+        };
       }
-      this.lastSyncAt = Date.now();
-      await playbookDB.setSetting('last_sync_at', this.lastSyncAt);
-      this.updateStatus('synced', 'Đã đồng bộ');
-      return { ok: true, message: flushed > 0 ? 'Đã đồng bộ lên Cloud' : 'Đã đồng bộ' };
-    } catch (err) {
-      const isAuth = err && (err.status === 401 || err.status === 403);
-      this.updateStatus('error', isAuth ? 'Cần quyền Cloud' : 'Lỗi lưu Cloud');
-      return {
-        ok: false,
-        message: isAuth ? 'Firebase từ chối quyền ghi. Kiểm tra Auth Token trong Cài đặt.' : 'Chưa thể đồng bộ lên Cloud (đã lưu an toàn trên máy).'
-      };
-    }
+    });
   }
 
   // ---------------------------------------------------------------------------
-  // FULL DELTA RECONCILIATION (MUTEX-PROTECTED)
+  // FULL DELTA RECONCILIATION (SERIALIZED MUTEX)
   // ---------------------------------------------------------------------------
   async syncAll({ forceFullCheck = false } = {}) {
     if (this.syncPromise) return this.syncPromise;
 
-    this.syncPromise = this._runSyncAll({ forceFullCheck }).finally(() => {
+    this.syncPromise = this.enqueueTask(() => this._runSyncAll({ forceFullCheck })).finally(() => {
       this.syncPromise = null;
     });
     return this.syncPromise;
@@ -405,11 +497,18 @@ class CloudSyncEngine {
       // 1. Push pending offline mutations first
       const flushRes = await this.flushOutbox();
 
-      // 2. Fetch lightweight meta index & tombstones in parallel
+      // 2. Fetch lightweight meta index, tombstones, resetAt, and shallow playbooks keys in parallel
+      // Shallow keys (~bytes) ensures devices still on legacy v1 writing only to playbooks/ are immediately detected!
       let cloudMetaMap = null;
       let cloudTombstones = null;
+      let remoteResetAt = 0;
+      let legacyIds = null;
 
-      const tasks = [];
+      const tasks = [
+        this.fetchJson(PATH_PLAYBOOKS, {}, { shallow: 'true' }).then((d) => {
+          legacyIds = d && typeof d === 'object' ? Object.keys(d) : [];
+        })
+      ];
       if (this.metaSupported) {
         tasks.push(
           this.fetchJson(PATH_META).then((d) => { cloudMetaMap = d || {}; }).catch((e) => {
@@ -421,8 +520,16 @@ class CloudSyncEngine {
         tasks.push(
           this.fetchJson(PATH_TOMBSTONES).then((d) => { cloudTombstones = d || {}; }).catch((e) => {
             if (!this.handleOptionalRuleError(e, 'tombstones')) {
-              // Non-fatal fallback
               cloudTombstones = {};
+            }
+          })
+        );
+      }
+      if (this.resetAtSupported) {
+        tasks.push(
+          this.fetchJson(PATH_RESET_AT).then((d) => { remoteResetAt = Number(d) || 0; }).catch((e) => {
+            if (!this.handleOptionalRuleError(e, 'resetAt')) {
+              remoteResetAt = 0;
             }
           })
         );
@@ -431,21 +538,28 @@ class CloudSyncEngine {
 
       const outboxList = await playbookDB.getOutbox();
       const outboxIds = new Set(outboxList.map((o) => o.id));
-      const localList = await playbookDB.getAllMeta();
-      const localMap = new Map(localList.map((m) => [m.id, m]));
+      let localList = await playbookDB.getAllMeta();
+      let localMap = new Map(localList.map((m) => [m.id, m]));
       const localTombs = await playbookDB.getTombstonesMap();
       const remoteTombs = cloudTombstones || {};
+      const lastResetAt = Number(await playbookDB.getSetting('last_reset_at', 0)) || 0;
 
       let changed = false;
 
-      // 3. Reconcile legacy playbooks node when meta is unsupported, empty, or force-checking
-      const needShallowCheck = forceFullCheck || !this.metaSupported || !cloudMetaMap || Object.keys(cloudMetaMap).length === 0;
-      let legacyIds = null;
-      if (needShallowCheck) {
-        const shallow = await this.fetchJson(PATH_PLAYBOOKS, {}, { shallow: 'true' });
-        legacyIds = shallow && typeof shallow === 'object' ? Object.keys(shallow) : [];
+      // 2b. Apply remote Clear-All marker (`resetAt`) so offline devices never resurrect cleared data
+      if (remoteResetAt > 0 && remoteResetAt > lastResetAt) {
+        for (const [id, localMeta] of localMap.entries()) {
+          if (outboxIds.has(id)) continue;
+          if ((Number(localMeta.updatedAt) || 0) <= remoteResetAt) {
+            await playbookDB.deletePlaybook(id, { fromRemote: true, queueSync: false, deletedAt: remoteResetAt });
+            localMap.delete(id);
+            changed = true;
+          }
+        }
+        await playbookDB.setSetting('last_reset_at', remoteResetAt);
       }
 
+      // 3. Reconcile any legacy playbooks missing from cloud meta index
       if (legacyIds && legacyIds.length > 0) {
         const metaKeys = new Set(cloudMetaMap ? Object.keys(cloudMetaMap) : []);
         const missingInMeta = legacyIds.filter((id) => !metaKeys.has(id));
@@ -581,8 +695,15 @@ class CloudSyncEngine {
         if (knownCloudIds.has(id)) continue;
 
         const remoteTombAt = Number(remoteTombs[id]) || 0;
-        if (remoteTombAt && remoteTombAt >= (Number(localMeta.updatedAt) || 0)) {
-          await playbookDB.deletePlaybook(id, { fromRemote: true, queueSync: false, deletedAt: remoteTombAt });
+        const effectiveResetAt = Math.max(remoteResetAt, lastResetAt);
+        const itemUpdated = Number(localMeta.updatedAt) || 0;
+
+        if ((remoteTombAt && remoteTombAt >= itemUpdated) || (effectiveResetAt && itemUpdated <= effectiveResetAt)) {
+          await playbookDB.deletePlaybook(id, {
+            fromRemote: true,
+            queueSync: false,
+            deletedAt: Math.max(remoteTombAt, effectiveResetAt)
+          });
           changed = true;
           continue;
         }
@@ -657,14 +778,26 @@ class CloudSyncEngine {
 
     const promise = (async () => {
       try {
+        const pending = await playbookDB.getOutboxItem(id);
+        const pendingChanged = new Set(pending?.op === 'patch' ? (pending.changedImageKeys || []) : []);
+        // If a full local upsert is waiting to be pushed, keep local images intact
+        if (pending?.op === 'upsert') {
+          return playbookDB.getFullById(id);
+        }
+
         const raw = await this.fetchJson(`${PATH_PLAYBOOKS}/${encodeURIComponent(id)}`, {}, {}, 30000);
         if (!raw) return playbookDB.getFullById(id);
         const normalized = normalizePlaybook({ ...raw, id });
         if (!normalized) return playbookDB.getFullById(id);
 
+        const localImages = await playbookDB.getImagesById(id);
         const imgFrames = {};
         const thumbs = {};
         for (const key of FRAME_KEYS) {
+          if (pendingChanged.has(key)) {
+            imgFrames[key] = localImages?.frames?.[key] || '';
+            continue;
+          }
           imgFrames[key] = normalized.frames[key].image || '';
           if (imgFrames[key] && !meta.frames?.[key]?.thumb) {
             try {
@@ -731,7 +864,17 @@ class CloudSyncEngine {
             if (payload.data === null && e.type === 'put') {
               // Confirm via clear-all only if no local outbox items exist
               if (outboxIds.size === 0) {
+                let remoteReset = Date.now();
+                if (this.resetAtSupported) {
+                  try {
+                    const r = await this.fetchJson(PATH_RESET_AT);
+                    if (r) remoteReset = Number(r) || remoteReset;
+                  } catch (err2) {
+                    this.handleOptionalRuleError(err2, 'resetAt');
+                  }
+                }
                 await playbookDB.clearAll({ fromRemote: true, queueSync: false });
+                await playbookDB.setSetting('last_reset_at', remoteReset);
                 changed = true;
               }
             } else if (payload.data && typeof payload.data === 'object') {

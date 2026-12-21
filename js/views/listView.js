@@ -319,3 +319,4 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
     resetFilters
   };
 }
+

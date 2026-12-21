@@ -51,10 +51,10 @@ export function createEditorView({ onSaved, onCancel }) {
 
   // In-memory frame image state (replaces DOM hidden inputs)
   let frameImages = {
-    f1: { image: '', thumb: '', sizeBytes: 0, ratioLabel: '' },
-    f2: { image: '', thumb: '', sizeBytes: 0, ratioLabel: '' },
-    f3: { image: '', thumb: '', sizeBytes: 0, ratioLabel: '' },
-    f4: { image: '', thumb: '', sizeBytes: 0, ratioLabel: '' }
+    f1: { image: '', thumb: '', sizeBytes: 0, ratioLabel: '', missingRemote: false, touched: false },
+    f2: { image: '', thumb: '', sizeBytes: 0, ratioLabel: '', missingRemote: false, touched: false },
+    f3: { image: '', thumb: '', sizeBytes: 0, ratioLabel: '', missingRemote: false, touched: false },
+    f4: { image: '', thumb: '', sizeBytes: 0, ratioLabel: '', missingRemote: false, touched: false }
   };
   let dragSourceFrame = null;
   let lastFocusedFrame = 1;
@@ -117,19 +117,43 @@ export function createEditorView({ onSaved, onCancel }) {
     const previewImg = document.getElementById(`preview-img-${frameIndex}`);
     const sizePill = document.getElementById(`img-size-${frameIndex}`);
     const swapBtn = document.getElementById(`btn-swap-img-${frameIndex}`);
+    const dropzone = document.getElementById(`dropzone-${frameIndex}`);
+
+    // Show unambiguous badge if full-res image wasn't loaded (offline/stale) so user knows it is protected
+    let protBadge = dropzone?.querySelector('.protected-img-badge');
+    if (data.missingRemote) {
+      if (!protBadge && dropzone) {
+        protBadge = document.createElement('div');
+        protBadge.className = 'protected-img-badge';
+        protBadge.textContent = 'Ảnh gốc chưa tải — sẽ giữ nguyên trên Cloud khi lưu';
+        dropzone.appendChild(protBadge);
+      }
+    } else if (protBadge) {
+      protBadge.remove();
+    }
 
     const displaySrc = data.image || data.thumb || '';
-    if (displaySrc && isSafeImageSrc(displaySrc)) {
-      previewImg.src = displaySrc;
+    const hasDisplayable = Boolean((displaySrc && isSafeImageSrc(displaySrc)) || data.missingRemote);
+    if (hasDisplayable) {
+      if (displaySrc && isSafeImageSrc(displaySrc)) {
+        previewImg.src = displaySrc;
+        previewImg.classList.remove('hidden');
+      } else {
+        previewImg.removeAttribute('src');
+        previewImg.classList.add('hidden');
+      }
       idleState.classList.add('hidden');
       previewState.classList.remove('hidden');
       if (sizePill) {
-        sizePill.textContent = data.ratioLabel || (data.sizeBytes ? formatBytes(data.sizeBytes) : '');
+        sizePill.textContent = data.missingRemote
+          ? 'Đang bảo vệ ảnh cũ'
+          : (data.ratioLabel || (data.sizeBytes ? formatBytes(data.sizeBytes) : ''));
         sizePill.classList.toggle('hidden', !sizePill.textContent);
       }
-      if (swapBtn) swapBtn.classList.remove('hidden');
+      if (swapBtn) swapBtn.classList.toggle('hidden', Boolean(data.missingRemote));
     } else {
       previewImg.removeAttribute('src');
+      previewImg.classList.remove('hidden');
       previewState.classList.add('hidden');
       idleState.classList.remove('hidden');
       if (sizePill) {
@@ -141,7 +165,7 @@ export function createEditorView({ onSaved, onCancel }) {
   }
 
   function clearFrameImage(frameIndex) {
-    frameImages[`f${frameIndex}`] = { image: '', thumb: '', sizeBytes: 0, ratioLabel: '' };
+    frameImages[`f${frameIndex}`] = { image: '', thumb: '', sizeBytes: 0, ratioLabel: '', missingRemote: false, touched: true };
     const fileInput = document.getElementById(`file-input-${frameIndex}`);
     if (fileInput) fileInput.value = '';
     updateFramePreviewUi(frameIndex);
@@ -152,9 +176,13 @@ export function createEditorView({ onSaved, onCancel }) {
     if (a === b || a < 1 || a > 4 || b < 1 || b > 4) return;
     const keyA = `f${a}`;
     const keyB = `f${b}`;
+    if (frameImages[keyA].missingRemote || frameImages[keyB].missingRemote) {
+      showToast('Không thể đổi chỗ khung chưa tải ảnh gốc về máy', 'error');
+      return;
+    }
     const tmp = frameImages[keyA];
-    frameImages[keyA] = frameImages[keyB];
-    frameImages[keyB] = tmp;
+    frameImages[keyA] = { ...frameImages[keyB], touched: true };
+    frameImages[keyB] = { ...tmp, touched: true };
     updateFramePreviewUi(a);
     updateFramePreviewUi(b);
     markDirty();
@@ -183,7 +211,9 @@ export function createEditorView({ onSaved, onCancel }) {
         sizeBytes: out.compressedBytes,
         ratioLabel: savedPct >= 10
           ? `${formatBytes(out.compressedBytes)} (-${savedPct}%)`
-          : formatBytes(out.compressedBytes)
+          : formatBytes(out.compressedBytes),
+        missingRemote: false,
+        touched: true
       };
 
       updateFramePreviewUi(frameIndex);
@@ -222,7 +252,7 @@ export function createEditorView({ onSaved, onCancel }) {
     renderPresetButtons();
 
     for (let i = 1; i <= 4; i++) {
-      frameImages[`f${i}`] = { image: '', thumb: '', sizeBytes: 0, ratioLabel: '' };
+      frameImages[`f${i}`] = { image: '', thumb: '', sizeBytes: 0, ratioLabel: '', missingRemote: false, touched: false };
       updateFramePreviewUi(i);
       document.getElementById(`edit-note-${i}`).value = '';
     }
@@ -244,17 +274,25 @@ export function createEditorView({ onSaved, onCancel }) {
       editRr.value = item.rr || '';
       editTags.value = Array.isArray(item.tags) ? item.tags.join(', ') : '';
 
+      let protectedCount = 0;
       for (let i = 1; i <= 4; i++) {
         const f = item.frames?.[`f${i}`] || {};
         if (f.timeframe) document.getElementById(`edit-tf-${i}`).value = f.timeframe;
         document.getElementById(`edit-note-${i}`).value = f.note || '';
+        const isMissingRemote = Boolean(f.hasImage && !f.image);
+        if (isMissingRemote) protectedCount++;
         frameImages[`f${i}`] = {
           image: f.image || '',
           thumb: f.thumb || '',
           sizeBytes: f.sizeBytes || 0,
-          ratioLabel: f.sizeBytes ? formatBytes(f.sizeBytes) : ''
+          ratioLabel: f.sizeBytes ? formatBytes(f.sizeBytes) : '',
+          missingRemote: isMissingRemote,
+          touched: false
         };
         updateFramePreviewUi(i);
+      }
+      if (protectedCount > 0) {
+        showToast(`Chưa tải được ${protectedCount} ảnh gốc — ảnh cũ trên Cloud sẽ được bảo vệ khi lưu`, 'info', { duration: 4800 });
       }
     } else if (mode === 'duplicate' && duplicateFrom) {
       state.editingId = null;
@@ -275,7 +313,9 @@ export function createEditorView({ onSaved, onCancel }) {
           image: f.image || '',
           thumb: f.thumb || '',
           sizeBytes: f.sizeBytes || 0,
-          ratioLabel: f.sizeBytes ? formatBytes(f.sizeBytes) : ''
+          ratioLabel: f.sizeBytes ? formatBytes(f.sizeBytes) : '',
+          missingRemote: false,
+          touched: Boolean(f.image)
         };
         updateFramePreviewUi(i);
       }
@@ -339,16 +379,21 @@ export function createEditorView({ onSaved, onCancel }) {
     }
 
     const frames = {};
+    const protectedFrames = [];
+    const changedImageKeys = [];
     for (let i = 0; i < FRAME_KEYS.length; i++) {
       const key = FRAME_KEYS[i];
       const idx = i + 1;
       const imgData = frameImages[key];
+      if (imgData.missingRemote) protectedFrames.push(key);
+      else if (imgData.touched) changedImageKeys.push(key);
+
       frames[key] = {
         role: FRAME_ROLES[key],
         timeframe: document.getElementById(`edit-tf-${idx}`).value,
         image: imgData.image || '',
         thumb: imgData.thumb || '',
-        hasImage: Boolean(imgData.image),
+        hasImage: Boolean(imgData.image || imgData.missingRemote),
         sizeBytes: imgData.sizeBytes || 0,
         note: document.getElementById(`edit-note-${idx}`).value.trim()
       };
@@ -367,11 +412,14 @@ export function createEditorView({ onSaved, onCancel }) {
 
     setSavingState(true);
     try {
-      const { full } = await playbookDB.saveFull(playbook, {
-        preserveTimestamp: false,
-        fromRemote: false,
-        queueSync: true
-      });
+      const saveResult = (playbook.id && protectedFrames.length > 0)
+        ? await playbookDB.savePartialUpdate(playbook, { protectedFrames, changedImageKeys })
+        : await playbookDB.saveFull(playbook, {
+            preserveTimestamp: false,
+            fromRemote: false,
+            queueSync: true
+          });
+      const { full } = saveResult;
       clearDirty();
 
       // Push immediately in background; honest toast if offline/error
@@ -603,6 +651,19 @@ export function createEditorView({ onSaved, onCancel }) {
     handleImageFile(imageFile, targetFrame);
   });
 
+  // Keyboard shortcut: Ctrl+S / Cmd+S saves immediately while editing
+  document.addEventListener('keydown', (e) => {
+    if (state.view !== 'editor') return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      if (!isSaving && typeof form.requestSubmit === 'function') {
+        form.requestSubmit();
+      } else if (!isSaving) {
+        handleSubmit(e);
+      }
+    }
+  });
+
   // Warn before closing browser tab with unsaved edits
   window.addEventListener('beforeunload', (e) => {
     if (state.view === 'editor' && state.editorDirty) {
@@ -622,3 +683,4 @@ export function createEditorView({ onSaved, onCancel }) {
     clearDirty
   };
 }
+

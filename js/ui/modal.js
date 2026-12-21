@@ -162,3 +162,4 @@ export function showToast(message, type = 'info', options = {}) {
 
   setTimeout(dismiss, duration);
 }
+

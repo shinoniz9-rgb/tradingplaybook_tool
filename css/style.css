@@ -1262,6 +1262,7 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .form-label {
@@ -1297,7 +1298,10 @@ html, body {
   gap: 12px;
 }
 
-.form-grid-4 .select-control {
+.form-grid-4 .select-control,
+.form-grid-4 .input-control {
+  width: 100%;
+  min-width: 0;
   padding: 9px 10px;
 }
 
@@ -1516,6 +1520,23 @@ html, body {
 
 .upload-dropzone.is-processing .dropzone-processing-badge {
   display: flex;
+}
+
+.protected-img-badge {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  right: 8px;
+  background-color: rgba(245, 158, 11, 0.18);
+  border: 1px solid #b45309;
+  color: #fde68a;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  padding: 5px 8px;
+  border-radius: 5px;
+  text-align: center;
+  pointer-events: none;
+  z-index: 4;
 }
 
 .upload-idle-state {
@@ -2331,8 +2352,29 @@ html, body {
   }
 
   .form-grid-4 {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
+  }
+
+  .editor-meta-card,
+  .editor-tf-card {
+    min-width: 0;
+  }
+
+  .editor-top-bar {
+    gap: 6px;
+  }
+
+  .editor-top-bar .btn {
+    padding: 6px 9px;
+    font-size: 11.5px;
+  }
+
+  .editor-heading-text {
+    font-size: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .presets-row {
@@ -2349,13 +2391,16 @@ html, body {
 
   .btn-preset {
     flex-direction: column;
+    justify-content: center;
     gap: 2px;
-    padding: 6px 4px;
+    padding: 6px 2px;
     text-align: center;
   }
 
   .preset-tfs {
-    font-size: 9px;
+    font-size: 8.5px;
+    white-space: nowrap;
+    letter-spacing: -0.02em;
   }
 
   .editor-mobile-tabs {

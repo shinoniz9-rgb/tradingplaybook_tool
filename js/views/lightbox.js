@@ -220,6 +220,11 @@ export function createLightbox() {
     const wasSingle = activePointers.size === 1;
     activePointers.delete(e.pointerId);
     if (activePointers.size < 2) lastPinchDist = 0;
+    // Re-anchor panStart to remaining finger so lifting 1 of 2 pinch fingers never jumps the image
+    if (activePointers.size === 1) {
+      const [rem] = activePointers.values();
+      panStart = { x: rem.x, y: rem.y, tx, ty };
+    }
     img.classList.remove('dragging');
 
     if (wasSingle && movedDistance < 8) {
@@ -271,3 +276,4 @@ export function createLightbox() {
 
   return { open, close, isOpen };
 }
+

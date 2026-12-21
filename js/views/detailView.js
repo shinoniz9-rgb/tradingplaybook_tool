@@ -355,3 +355,4 @@ export function createDetailView({ onBack, onEdit, onDuplicate, onDelete, onOpen
     }
   };
 }
+

@@ -519,6 +519,109 @@ class PlaybookDB {
     return existing;
   }
 
+  async savePartialUpdate(playbookInput, { protectedFrames = [], changedImageKeys = [] } = {}) {
+    const db = await this.open();
+    const now = Date.now();
+    const id = playbookInput.id;
+    if (!id) throw new Error('Thiếu ID mô hình khi cập nhật một phần');
+
+    const protectedSet = new Set(protectedFrames);
+    const changedSet = new Set(changedImageKeys);
+
+    const tx = db.transaction([STORE_META, STORE_IMAGES, STORE_OUTBOX, STORE_TOMBSTONES], 'readwrite');
+    const metaStore = tx.objectStore(STORE_META);
+    const imgStore = tx.objectStore(STORE_IMAGES);
+    const outboxStore = tx.objectStore(STORE_OUTBOX);
+    const tombStore = tx.objectStore(STORE_TOMBSTONES);
+
+    const existingMeta = await reqToPromise(metaStore.get(id));
+    if (!existingMeta) throw new Error('Không tìm thấy mô hình để cập nhật');
+
+    const existingImages = (await reqToPromise(imgStore.get(id))) || {
+      id,
+      frames: { f1: '', f2: '', f3: '', f4: '' },
+      updatedAt: existingMeta.updatedAt || now
+    };
+    const prevOutbox = await reqToPromise(outboxStore.get(id));
+
+    const nextFramesMeta = {};
+    const nextImgFrames = { ...existingImages.frames };
+
+    for (let i = 0; i < FRAME_KEYS.length; i++) {
+      const key = FRAME_KEYS[i];
+      const src = playbookInput.frames?.[key] || {};
+      const prevMeta = existingMeta.frames?.[key] || {};
+
+      if (protectedSet.has(key) && !changedSet.has(key)) {
+        // Keep existing cloud image metadata untouched; only update role/timeframe/note
+        nextFramesMeta[key] = {
+          role: src.role || prevMeta.role || FRAME_ROLES[key],
+          timeframe: src.timeframe || prevMeta.timeframe || PRESETS.swing.tfs[i],
+          note: typeof src.note === 'string' ? src.note : '',
+          hasImage: Boolean(prevMeta.hasImage),
+          sizeBytes: Number(prevMeta.sizeBytes) || 0,
+          thumb: prevMeta.thumb || ''
+        };
+      } else {
+        const img = typeof src.image === 'string' && isSafeImageSrc(src.image) ? src.image : '';
+        const thumb = typeof src.thumb === 'string' && isSafeImageSrc(src.thumb)
+          ? src.thumb
+          : (img && prevMeta.thumb ? prevMeta.thumb : '');
+        nextImgFrames[key] = img;
+        nextFramesMeta[key] = {
+          role: src.role || prevMeta.role || FRAME_ROLES[key],
+          timeframe: src.timeframe || prevMeta.timeframe || PRESETS.swing.tfs[i],
+          note: typeof src.note === 'string' ? src.note : '',
+          hasImage: Boolean(img),
+          sizeBytes: img ? (Number(src.sizeBytes) || estimateDataUrlBytes(img)) : 0,
+          thumb
+        };
+      }
+    }
+
+    const updatedMeta = {
+      ...existingMeta,
+      title: String(playbookInput.title || '').trim(),
+      pair: String(playbookInput.pair || 'XAU').trim().toUpperCase(),
+      position: playbookInput.position === 'SELL' ? 'SELL' : 'BUY',
+      outcome: ['Thắng', 'Thua', 'Hòa', 'Quan sát'].includes(playbookInput.outcome) ? playbookInput.outcome : 'Quan sát',
+      rr: String(playbookInput.rr || '').trim().slice(0, 24),
+      tags: Array.isArray(playbookInput.tags) ? playbookInput.tags : [],
+      updatedAt: now,
+      imagesStale: protectedSet.size > 0,
+      frames: nextFramesMeta
+    };
+
+    const updatedImages = {
+      id,
+      frames: nextImgFrames,
+      updatedAt: now
+    };
+
+    metaStore.put(updatedMeta);
+    imgStore.put(updatedImages);
+
+    const mergedChangedKeys = [
+      ...new Set([
+        ...(prevOutbox?.op === 'patch' && Array.isArray(prevOutbox.changedImageKeys) ? prevOutbox.changedImageKeys : []),
+        ...changedSet
+      ])
+    ];
+
+    outboxStore.put({
+      id,
+      op: 'patch',
+      updatedAt: now,
+      changedImageKeys: mergedChangedKeys,
+      queuedAt: now,
+      retries: 0
+    });
+    tombStore.delete(id);
+
+    await txDone(tx);
+    return { full: combineMetaAndImages(updatedMeta, updatedImages), meta: updatedMeta };
+  }
+
   async markSynced(id, syncedAt = Date.now()) {
     if (!id) return;
     const db = await this.open();
@@ -590,6 +693,24 @@ class PlaybookDB {
     const db = await this.open();
     const tx = db.transaction([STORE_OUTBOX], 'readonly');
     return (await reqToPromise(tx.objectStore(STORE_OUTBOX).getAll())) || [];
+  }
+
+  async getOutboxItem(id) {
+    if (!id) return null;
+    const db = await this.open();
+    const tx = db.transaction([STORE_OUTBOX], 'readonly');
+    return (await reqToPromise(tx.objectStore(STORE_OUTBOX).get(id))) || null;
+  }
+
+  async removeOutboxItemIfMatch(id, expectedOp, expectedUpdatedAt) {
+    const db = await this.open();
+    const tx = db.transaction([STORE_OUTBOX], 'readwrite');
+    const store = tx.objectStore(STORE_OUTBOX);
+    const cur = await reqToPromise(store.get(id));
+    if (cur && cur.op === expectedOp && Number(cur.updatedAt) === Number(expectedUpdatedAt)) {
+      store.delete(id);
+    }
+    await txDone(tx);
   }
 
   async removeOutboxItem(id) {
