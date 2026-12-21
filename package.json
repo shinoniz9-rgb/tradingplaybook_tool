@@ -1,11 +1,12 @@
 {
   "name": "tradingplaybook-tool",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Trading Playbook - Cong cu luu tru mo hinh Gia va RSI da khung thoi gian",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js --open",
+    "check": "node --check server.js && node --check sw.js"
   },
   "keywords": [
     "trading",

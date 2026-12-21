@@ -2,8 +2,10 @@
 title Push Trading Playbook len GitHub
 cd /d "%~dp0"
 echo ======================================================
-echo    DANG PUSH CODE LEN GITHUB (shinoniz9-rgb)...
+echo    DANG KIEM TRA VA PUSH CODE LEN GITHUB...
 echo ======================================================
+git status -sb
+echo.
 git push -u origin main
 if %errorlevel% equ 0 (
     echo.
@@ -13,10 +15,8 @@ if %errorlevel% equ 0 (
 ) else (
     echo.
     echo ======================================================
-    echo  [CHU Y] Neu bao loi 'Repository not found':
-    echo  Vui long vao https://github.com/new tao repo ten:
-    echo  'tradingplaybook_tool' (chon Public hoac Private)
-    echo  roi nhap dup chuot lai vao file push_github.bat nay nhe!
+    echo  [CHU Y] Khong the push len GitHub.
+    echo  Hay kiem tra ket noi mang, quyen dang nhap hoac URL remote.
     echo ======================================================
 )
 pause
