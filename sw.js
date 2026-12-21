@@ -1,11 +1,11 @@
 /**
- * Trading Playbook v2 - Lightweight Offline App Shell Service Worker
+ * Trading Playbook v2.1 - Lightweight Offline App Shell Service Worker
  * - Network-first for HTML navigations (offline fallback to cached index.html)
  * - Stale-while-revalidate for same-origin static assets (JS/CSS/Icons)
  * - Never intercepts Firebase RTDB or cross-origin API requests
  */
 
-const CACHE_NAME = 'trading-playbook-v2.0.2';
+const CACHE_NAME = 'trading-playbook-v2.1.0';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -15,6 +15,7 @@ const APP_SHELL_ASSETS = [
   './js/main.js',
   './js/state.js',
   './js/db.js',
+  './js/firebaseClient.js',
   './js/sync.js',
   './js/image.js',
   './js/ui/dom.js',
@@ -57,10 +58,8 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
-  // Skip cross-origin calls (Firebase RTDB, Google Fonts CDN, etc.)
   if (url.origin !== self.location.origin) return;
 
-  // Network-first for HTML navigations
   if (req.mode === 'navigate' || url.pathname.endsWith('.html')) {
     event.respondWith(
       fetch(req)
@@ -76,7 +75,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-while-revalidate for static local assets
   event.respondWith(
     caches.match(req).then((cached) => {
       const fetchPromise = fetch(req)
@@ -93,4 +91,3 @@ self.addEventListener('fetch', (event) => {
     })
   );
 });
-

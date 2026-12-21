@@ -31,7 +31,12 @@ async function loadImageSource(input) {
         width: bitmap.width,
         height: bitmap.height,
         cleanup: () => {
-          try { bitmap.close(); } catch {}
+          try {
+            bitmap.close();
+          } catch (err) {
+            // Bitmap may already be detached by browser
+            console.debug('bitmap.close skipped:', err?.message || err);
+          }
         }
       };
     } catch {

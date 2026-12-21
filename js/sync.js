@@ -1,107 +1,123 @@
 /**
  * Trading Playbook - Delta Cloud Sync Engine (Firebase RTDB)
- *
- * Key upgrades over v1:
- * - Zero `suppressOutbound` self-blocking bug (remote writes never touch outbox)
- * - Offline Outbox + Tombstones + Last-Write-Wins (`updatedAt`) reconciliation
- * - Lightweight Delta Sync via `tradingplaybook/meta` + lazy full-image fetch
- * - Backward-compatible with existing `tradingplaybook/playbooks` data (and falls back gracefully if rules restrict sibling paths)
- * - Eliminates duplicate REST + SSE full-database downloads
- * - Listens to both `put` and `patch` SSE events + closes SSE cleanly on `pagehide`
- * - Honest `{ ok, offline, message }` return values so UI never fakes success
- * - Optional local-only Firebase Auth token (`?auth=...`) & URL override
+ * v2.1 upgrades:
+ * - Split Firebase REST client into `firebaseClient.js` (timeout + payload guards)
+ * - Separated `tradingplaybook/meta` (text-only ~300B/item) & `tradingplaybook/thumbs` (lazy previews)
+ * - Full backward compatibility with existing `tradingplaybook/playbooks` & embedded meta thumbs
+ * - SSE events serialized through `_serialQueue` (zero race with syncAll/mutations)
+ * - `resetAt` written BEFORE deleting meta/playbooks during Clear-All
+ * - Outbox retry cap + exponential backoff + read-only share mode write-blocking
+ * - Auto-prune tombstones older than 180 days
  */
 
-import { CLEAR_ALL_OUTBOX_ID, extractMetaFromFull, playbookDB } from './db.js';
+import { CLEAR_ALL_OUTBOX_ID, MAX_OUTBOX_RETRIES, extractMetaFromFull, playbookDB } from './db.js';
+import { DEFAULT_FIREBASE_URL, FirebaseClient } from './firebaseClient.js';
 import { generateThumbnail } from './image.js';
-import { FRAME_KEYS, normalizePlaybook, sanitizeId } from './ui/dom.js';
+import { state } from './state.js';
+import { FRAME_KEYS, isSafeImageSrc, normalizePlaybook, sanitizeId } from './ui/dom.js';
 
-const DEFAULT_FIREBASE_URL = 'https://aihoctap-4722c-default-rtdb.asia-southeast1.firebasedatabase.app';
 const PATH_PLAYBOOKS = 'tradingplaybook/playbooks';
 const PATH_META = 'tradingplaybook/meta';
+const PATH_THUMBS = 'tradingplaybook/thumbs';
 const PATH_TOMBSTONES = 'tradingplaybook/tombstones';
 const PATH_RESET_AT = 'tradingplaybook/resetAt';
 
-function stripThumbForSafeSize(meta) {
-  // Keep thumbnails compact in RTDB meta; if somehow a full legacy image ended up inside thumb, drop it.
-  const copy = { ...meta, frames: {} };
+const TOMBSTONE_MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000;
+
+function extractTextOnlyMeta(meta) {
+  const frames = {};
   for (const key of FRAME_KEYS) {
     const f = meta.frames?.[key] || {};
-    const thumb = (typeof f.thumb === 'string' && f.thumb.length < 90000) ? f.thumb : '';
-    copy.frames[key] = {
+    frames[key] = {
       role: f.role,
       timeframe: f.timeframe,
       note: f.note || '',
       hasImage: Boolean(f.hasImage),
-      sizeBytes: Number(f.sizeBytes) || 0,
-      thumb
+      sizeBytes: Number(f.sizeBytes) || 0
     };
   }
-  return copy;
+  return {
+    schemaVersion: meta.schemaVersion || 2,
+    id: meta.id,
+    title: meta.title || '',
+    pair: meta.pair || 'XAU',
+    position: meta.position === 'SELL' ? 'SELL' : 'BUY',
+    outcome: meta.outcome || 'Quan sát',
+    rr: meta.rr || '',
+    tags: Array.isArray(meta.tags) ? meta.tags : [],
+    createdAt: Number(meta.createdAt) || Date.now(),
+    updatedAt: Number(meta.updatedAt) || Date.now(),
+    frames
+  };
+}
+
+function extractThumbsPayload(meta) {
+  const out = {};
+  let hasAny = false;
+  for (const key of FRAME_KEYS) {
+    const t = meta.frames?.[key]?.thumb;
+    if (typeof t === 'string' && isSafeImageSrc(t) && t.length < 90000) {
+      out[key] = t;
+      hasAny = true;
+    } else {
+      out[key] = '';
+    }
+  }
+  return { out, hasAny };
 }
 
 class CloudSyncEngine {
   constructor() {
-    this.baseUrl = DEFAULT_FIREBASE_URL;
-    this.authToken = '';
+    this.client = new FirebaseClient(DEFAULT_FIREBASE_URL, '');
     this.activeSse = null;
-    this.sseMode = 'meta'; // 'meta' | 'none'
     this.ignoreInitialSseRoot = false;
     this.syncPromise = null;
     this._serialQueue = Promise.resolve();
     this.metaSupported = true;
+    this.thumbsSupported = true;
     this.tombstonesSupported = true;
     this.resetAtSupported = true;
-    this.status = 'idle'; // 'synced' | 'syncing' | 'error' | 'offline' | 'pending'
+    this.status = 'idle';
     this.onDataChange = null;
     this.onStatusChange = null;
     this.inFlightImageLoads = new Map();
+    this.inFlightThumbLoads = new Set();
     this.lifecycleBound = false;
     this.lastSyncAt = 0;
   }
 
-  // Serial mutex shared by BOTH syncAll() and notifyLocalMutation() so Undo/Delete/Edit never race.
   enqueueTask(fn) {
     const run = this._serialQueue.then(() => fn(), () => fn());
     this._serialQueue = run.catch(() => {});
     return run;
   }
 
-  buildUrl(path, params = {}) {
-    const url = new URL(`${this.baseUrl.replace(/\/+$/, '')}/${path}.json`);
-    if (this.authToken) url.searchParams.set('auth', this.authToken);
-    for (const [k, v] of Object.entries(params)) {
-      url.searchParams.set(k, String(v));
-    }
-    return url.toString();
-  }
-
   updateStatus(status, label = '') {
     this.status = status;
-    if (this.onStatusChange) {
-      this.onStatusChange({ status, label });
-    }
+    if (this.onStatusChange) this.onStatusChange({ status, label });
   }
 
   async loadConfig() {
     const savedUrl = await playbookDB.getSetting('firebase_url_override', '');
     const savedToken = await playbookDB.getSetting('firebase_auth_token', '');
     const savedLastSync = await playbookDB.getSetting('last_sync_at', 0);
-    this.baseUrl = (savedUrl && /^https:\/\//i.test(savedUrl)) ? savedUrl.replace(/\/+$/, '') : DEFAULT_FIREBASE_URL;
-    this.authToken = typeof savedToken === 'string' ? savedToken.trim() : '';
+    this.client.configure({ baseUrl: savedUrl, authToken: savedToken });
     this.lastSyncAt = Number(savedLastSync) || 0;
   }
 
   async saveConfig({ urlOverride = '', authToken = '' }) {
+    if (state.readOnly) {
+      throw new Error('Đang ở chế độ Chỉ xem — không thể thay đổi cấu hình Cloud.');
+    }
     const cleanUrl = String(urlOverride || '').trim().replace(/\/+$/, '');
     if (cleanUrl && !/^https:\/\//i.test(cleanUrl)) {
       throw new Error('URL Firebase phải bắt đầu bằng https://');
     }
     await playbookDB.setSetting('firebase_url_override', cleanUrl);
     await playbookDB.setSetting('firebase_auth_token', String(authToken || '').trim());
-    this.baseUrl = cleanUrl || DEFAULT_FIREBASE_URL;
-    this.authToken = String(authToken || '').trim();
+    this.client.configure({ baseUrl: cleanUrl, authToken });
     this.metaSupported = true;
+    this.thumbsSupported = true;
     this.tombstonesSupported = true;
     this.resetAtSupported = true;
     this.closeRealtimeListener();
@@ -113,12 +129,13 @@ class CloudSyncEngine {
   getConfig() {
     return {
       defaultUrl: DEFAULT_FIREBASE_URL,
-      baseUrl: this.baseUrl,
-      urlOverride: this.baseUrl === DEFAULT_FIREBASE_URL ? '' : this.baseUrl,
-      hasAuthToken: Boolean(this.authToken),
-      authToken: this.authToken,
+      baseUrl: this.client.baseUrl,
+      urlOverride: this.client.baseUrl === DEFAULT_FIREBASE_URL ? '' : this.client.baseUrl,
+      hasAuthToken: Boolean(this.client.authToken),
+      authToken: this.client.authToken,
       lastSyncAt: this.lastSyncAt,
-      metaSupported: this.metaSupported
+      metaSupported: this.metaSupported,
+      thumbsSupported: this.thumbsSupported
     };
   }
 
@@ -128,8 +145,8 @@ class CloudSyncEngine {
     await this.loadConfig();
     this.bindLifecycleEvents();
 
-    const outbox = await playbookDB.getOutbox();
     if (!navigator.onLine) {
+      const outbox = await playbookDB.getOutbox();
       this.updateStatus('offline', outbox.length > 0 ? `Ngoại tuyến (${outbox.length})` : 'Ngoại tuyến');
       return { ok: false, offline: true, message: 'Đang ngoại tuyến, sử dụng dữ liệu trên máy.' };
     }
@@ -155,9 +172,7 @@ class CloudSyncEngine {
       this.updateStatus('offline', outbox.length > 0 ? `Ngoại tuyến (${outbox.length})` : 'Ngoại tuyến');
     });
 
-    window.addEventListener('pagehide', () => {
-      this.closeRealtimeListener();
-    });
+    window.addEventListener('pagehide', () => this.closeRealtimeListener());
 
     window.addEventListener('pageshow', (e) => {
       if (e.persisted && navigator.onLine) {
@@ -172,74 +187,104 @@ class CloudSyncEngine {
     });
   }
 
-  // ---------------------------------------------------------------------------
-  // FETCH HELPERS
-  // ---------------------------------------------------------------------------
-  async fetchJson(path, options = {}, params = {}, timeoutMs = 12000) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const res = await fetch(this.buildUrl(path, params), {
-        ...options,
-        signal: controller.signal
-      });
-      if (!res.ok) {
-        const err = new Error(`HTTP ${res.status}`);
-        err.status = res.status;
-        throw err;
+  handleOptionalRuleError(err, kind) {
+    if (err && (err.status === 401 || err.status === 403)) {
+      if (kind === 'meta') this.metaSupported = false;
+      if (kind === 'thumbs') this.thumbsSupported = false;
+      if (kind === 'tombstones') this.tombstonesSupported = false;
+      if (kind === 'resetAt') this.resetAtSupported = false;
+      return true;
+    }
+    return false;
+  }
+
+  async writeMetaAndThumbs(metaBase) {
+    const id = sanitizeId(metaBase.id);
+    if (!id || state.readOnly) return;
+
+    if (this.metaSupported) {
+      try {
+        await this.client.put(`${PATH_META}/${encodeURIComponent(id)}`, extractTextOnlyMeta(metaBase));
+      } catch (e) {
+        if (!this.handleOptionalRuleError(e, 'meta')) throw e;
       }
-      if (res.status === 204) return null;
-      return await res.json();
-    } finally {
-      clearTimeout(timer);
+    }
+
+    if (this.thumbsSupported) {
+      const { out, hasAny } = extractThumbsPayload(metaBase);
+      try {
+        if (hasAny) {
+          await this.client.put(`${PATH_THUMBS}/${encodeURIComponent(id)}`, out);
+        } else {
+          await this.client.delete(`${PATH_THUMBS}/${encodeURIComponent(id)}`);
+        }
+      } catch (e) {
+        if (!this.handleOptionalRuleError(e, 'thumbs')) {
+          console.debug(`Không thể ghi thumbnail (${id}):`, e?.message || e);
+        }
+      }
     }
   }
 
   // ---------------------------------------------------------------------------
-  // OUTBOX FLUSH (OFFLINE-FIRST MUTATION QUEUE)
+  // OUTBOX FLUSH (WITH RETRY CAP, BACKOFF & READ-ONLY GUARD)
   // ---------------------------------------------------------------------------
-  async flushOutbox() {
-    if (!navigator.onLine) return { flushed: 0, remaining: (await playbookDB.getOutbox()).length };
+  async flushOutbox({ ignoreBackoff = false } = {}) {
+    if (state.readOnly) return { flushed: 0, remaining: 0, failed: 0 };
+    if (!navigator.onLine) {
+      const outbox = await playbookDB.getOutbox();
+      return { flushed: 0, remaining: outbox.length, failed: outbox.filter((o) => o.failed).length };
+    }
 
     const outbox = await playbookDB.getOutbox();
-    if (outbox.length === 0) return { flushed: 0, remaining: 0 };
+    if (outbox.length === 0) return { flushed: 0, remaining: 0, failed: 0 };
 
-    // Handle clear-all first if queued
     const clearEntry = outbox.find((x) => x.id === CLEAR_ALL_OUTBOX_ID);
     if (clearEntry) {
       const clearAt = Number(clearEntry.updatedAt) || Date.now();
-      await this.fetchJson(PATH_PLAYBOOKS, { method: 'DELETE' });
-      if (this.metaSupported) {
-        try { await this.fetchJson(PATH_META, { method: 'DELETE' }); } catch (e) { this.handleOptionalRuleError(e, 'meta'); }
-      }
-      if (this.tombstonesSupported) {
-        try { await this.fetchJson(PATH_TOMBSTONES, { method: 'DELETE' }); } catch (e) { this.handleOptionalRuleError(e, 'tombstones'); }
-      }
+      // Write resetAt FIRST so concurrent SSE listeners see the authoritative reset timestamp immediately
       if (this.resetAtSupported) {
         try {
-          await this.fetchJson(PATH_RESET_AT, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(clearAt)
-          });
+          await this.client.put(PATH_RESET_AT, clearAt);
         } catch (e) {
           this.handleOptionalRuleError(e, 'resetAt');
         }
       }
+      await this.client.delete(PATH_PLAYBOOKS);
+      if (this.metaSupported) {
+        try { await this.client.delete(PATH_META); } catch (e) { this.handleOptionalRuleError(e, 'meta'); }
+      }
+      if (this.thumbsSupported) {
+        try { await this.client.delete(PATH_THUMBS); } catch (e) { this.handleOptionalRuleError(e, 'thumbs'); }
+      }
+      if (this.tombstonesSupported) {
+        try { await this.client.delete(PATH_TOMBSTONES); } catch (e) { this.handleOptionalRuleError(e, 'tombstones'); }
+      }
       await playbookDB.setSetting('last_reset_at', clearAt);
       await playbookDB.removeOutboxItemIfMatch(CLEAR_ALL_OUTBOX_ID, clearEntry.op, clearEntry.updatedAt);
-      return { flushed: 1, remaining: 0, cleared: true };
+      return { flushed: 1, remaining: 0, failed: 0, cleared: true };
     }
 
     let flushed = 0;
     let remaining = 0;
+    let failed = 0;
+    const now = Date.now();
 
     for (const entry of outbox) {
-      try {
-        // Re-read entry right before pushing in case user hit Undo or edited again
-        const freshEntry = await playbookDB.getOutboxItem(entry.id);
-        if (!freshEntry) continue;
+      const freshEntry = await playbookDB.getOutboxItem(entry.id);
+      if (!freshEntry) continue;
 
+      if (!ignoreBackoff && (freshEntry.failed || (freshEntry.retries || 0) >= MAX_OUTBOX_RETRIES)) {
+        failed++;
+        remaining++;
+        continue;
+      }
+      if (!ignoreBackoff && freshEntry.nextAttemptAt && freshEntry.nextAttemptAt > now) {
+        remaining++;
+        continue;
+      }
+
+      try {
         if (freshEntry.op === 'delete') {
           await this.pushDeleteNow(freshEntry.id, freshEntry.updatedAt || Date.now());
           await playbookDB.removeOutboxItemIfMatch(freshEntry.id, freshEntry.op, freshEntry.updatedAt);
@@ -260,7 +305,6 @@ class CloudSyncEngine {
             await playbookDB.removeOutboxItemIfMatch(freshEntry.id, freshEntry.op, freshEntry.updatedAt);
             continue;
           }
-          // Skip pushing stale placeholder if full images haven't loaded yet
           if (full.imagesStale) {
             remaining++;
             continue;
@@ -272,36 +316,26 @@ class CloudSyncEngine {
         }
       } catch (err) {
         remaining++;
-        await playbookDB.bumpOutboxRetry(entry.id);
-        console.warn(`Lỗi đồng bộ outbox (${entry.id}):`, err);
-        if (err.status === 401 || err.status === 403) {
-          throw err;
-        }
+        const nonRetryable = Boolean(err?.nonRetryable);
+        await playbookDB.bumpOutboxRetry(freshEntry.id, err?.message || 'Lỗi đồng bộ', nonRetryable);
+        if (nonRetryable || (freshEntry.retries || 0) + 1 >= MAX_OUTBOX_RETRIES) failed++;
+        console.warn(`Lỗi đồng bộ outbox (${freshEntry.id}):`, err);
+        if (err?.status === 401 || err?.status === 403) throw err;
       }
     }
 
-    return { flushed, remaining };
-  }
-
-  handleOptionalRuleError(err, kind) {
-    if (err && (err.status === 401 || err.status === 403)) {
-      if (kind === 'meta') this.metaSupported = false;
-      if (kind === 'tombstones') this.tombstonesSupported = false;
-      if (kind === 'resetAt') this.resetAtSupported = false;
-      return true;
-    }
-    return false;
+    return { flushed, remaining, failed };
   }
 
   async pushPartialUpdateNow(fullPlaybook, changedImageKeys = []) {
+    if (state.readOnly) return;
     const id = sanitizeId(fullPlaybook.id);
     if (!id) return;
 
     const changedSet = new Set(changedImageKeys);
     const metaBase = extractMetaFromFull(fullPlaybook);
-
-    // Multi-path PATCH so untouched remote frame images are NEVER overwritten with empty strings
     const patchPayload = {
+      schemaVersion: 2,
       id,
       title: fullPlaybook.title,
       pair: fullPlaybook.pair,
@@ -317,32 +351,15 @@ class CloudSyncEngine {
       patchPayload[`frames/${key}/role`] = src.role || metaBase.frames[key].role;
       patchPayload[`frames/${key}/timeframe`] = src.timeframe || metaBase.frames[key].timeframe;
       patchPayload[`frames/${key}/note`] = src.note || '';
-      if (changedSet.has(key)) {
-        patchPayload[`frames/${key}/image`] = src.image || '';
-      }
+      if (changedSet.has(key)) patchPayload[`frames/${key}/image`] = src.image || '';
     }
 
-    await this.fetchJson(`${PATH_PLAYBOOKS}/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patchPayload)
-    }, {}, 25000);
-
-    if (this.metaSupported) {
-      try {
-        await this.fetchJson(`${PATH_META}/${encodeURIComponent(id)}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(stripThumbForSafeSize(metaBase))
-        });
-      } catch (e) {
-        if (!this.handleOptionalRuleError(e, 'meta')) throw e;
-      }
-    }
+    await this.client.patch(`${PATH_PLAYBOOKS}/${encodeURIComponent(id)}`, patchPayload);
+    await this.writeMetaAndThumbs(metaBase);
 
     if (this.tombstonesSupported) {
       try {
-        await this.fetchJson(`${PATH_TOMBSTONES}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        await this.client.delete(`${PATH_TOMBSTONES}/${encodeURIComponent(id)}`);
       } catch (e) {
         this.handleOptionalRuleError(e, 'tombstones');
       }
@@ -350,22 +367,24 @@ class CloudSyncEngine {
   }
 
   async pushUpsertNow(fullPlaybook) {
+    if (state.readOnly) return;
     const id = sanitizeId(fullPlaybook.id);
     if (!id) return;
 
-    // Ensure clean thumbnails exist before uploading meta
     const metaBase = extractMetaFromFull(fullPlaybook);
     for (const key of FRAME_KEYS) {
       const f = fullPlaybook.frames?.[key];
       if (f?.image && !metaBase.frames[key].thumb) {
         try {
           metaBase.frames[key].thumb = await generateThumbnail(f.image);
-        } catch {}
+        } catch (err) {
+          console.debug(`Không thể tạo thumbnail cho ${id}.${key}:`, err?.message || err);
+        }
       }
     }
 
-    // Store canonical full record in tradingplaybook/playbooks/{id} (v1 compatible)
     const canonical = {
+      schemaVersion: 2,
       id,
       title: fullPlaybook.title,
       pair: fullPlaybook.pair,
@@ -387,27 +406,12 @@ class CloudSyncEngine {
       };
     }
 
-    await this.fetchJson(`${PATH_PLAYBOOKS}/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(canonical)
-    }, {}, 25000);
-
-    if (this.metaSupported) {
-      try {
-        await this.fetchJson(`${PATH_META}/${encodeURIComponent(id)}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(stripThumbForSafeSize(metaBase))
-        });
-      } catch (e) {
-        if (!this.handleOptionalRuleError(e, 'meta')) throw e;
-      }
-    }
+    await this.client.put(`${PATH_PLAYBOOKS}/${encodeURIComponent(id)}`, canonical);
+    await this.writeMetaAndThumbs(metaBase);
 
     if (this.tombstonesSupported) {
       try {
-        await this.fetchJson(`${PATH_TOMBSTONES}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        await this.client.delete(`${PATH_TOMBSTONES}/${encodeURIComponent(id)}`);
       } catch (e) {
         this.handleOptionalRuleError(e, 'tombstones');
       }
@@ -415,34 +419,26 @@ class CloudSyncEngine {
   }
 
   async pushDeleteNow(id, deletedAt = Date.now()) {
+    if (state.readOnly) return;
     const safeId = sanitizeId(id);
     if (!safeId) return;
 
-    await this.fetchJson(`${PATH_PLAYBOOKS}/${encodeURIComponent(safeId)}`, { method: 'DELETE' });
-
+    await this.client.delete(`${PATH_PLAYBOOKS}/${encodeURIComponent(safeId)}`);
     if (this.metaSupported) {
-      try {
-        await this.fetchJson(`${PATH_META}/${encodeURIComponent(safeId)}`, { method: 'DELETE' });
-      } catch (e) {
-        if (!this.handleOptionalRuleError(e, 'meta')) throw e;
-      }
+      try { await this.client.delete(`${PATH_META}/${encodeURIComponent(safeId)}`); } catch (e) { if (!this.handleOptionalRuleError(e, 'meta')) throw e; }
     }
-
+    if (this.thumbsSupported) {
+      try { await this.client.delete(`${PATH_THUMBS}/${encodeURIComponent(safeId)}`); } catch (e) { this.handleOptionalRuleError(e, 'thumbs'); }
+    }
     if (this.tombstonesSupported) {
-      try {
-        await this.fetchJson(`${PATH_TOMBSTONES}/${encodeURIComponent(safeId)}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(deletedAt)
-        });
-      } catch (e) {
-        this.handleOptionalRuleError(e, 'tombstones');
-      }
+      try { await this.client.put(`${PATH_TOMBSTONES}/${encodeURIComponent(safeId)}`, deletedAt); } catch (e) { this.handleOptionalRuleError(e, 'tombstones'); }
     }
   }
 
-  // Trigger immediate background push after a local mutation (strictly serialized via _serialQueue)
-  async notifyLocalMutation() {
+  async notifyLocalMutation({ ignoreBackoff = false } = {}) {
+    if (state.readOnly) {
+      return { ok: false, readOnly: true, message: 'Đang ở chế độ Chỉ xem — thay đổi không được đẩy lên Cloud.' };
+    }
     if (!navigator.onLine) {
       const outbox = await playbookDB.getOutbox();
       this.updateStatus('offline', outbox.length > 0 ? `Ngoại tuyến (${outbox.length})` : 'Ngoại tuyến');
@@ -452,7 +448,11 @@ class CloudSyncEngine {
     return this.enqueueTask(async () => {
       this.updateStatus('syncing', 'Đang lưu Cloud...');
       try {
-        const { flushed, remaining } = await this.flushOutbox();
+        const { flushed, remaining, failed } = await this.flushOutbox({ ignoreBackoff });
+        if (failed > 0) {
+          this.updateStatus('error', `Lỗi đồng bộ (${failed})`);
+          return { ok: false, failed, message: `Có ${failed} mục lỗi đồng bộ — mở Cài đặt để xem và thử lại.` };
+        }
         if (remaining > 0) {
           this.updateStatus('pending', `Chờ đồng bộ (${remaining})`);
           return { ok: false, message: `Còn ${remaining} thay đổi chưa đồng bộ lên Cloud.` };
@@ -466,7 +466,9 @@ class CloudSyncEngine {
         this.updateStatus('error', isAuth ? 'Cần quyền Cloud' : 'Lỗi lưu Cloud');
         return {
           ok: false,
-          message: isAuth ? 'Firebase từ chối quyền ghi. Kiểm tra Auth Token trong Cài đặt.' : 'Chưa thể đồng bộ lên Cloud (đã lưu an toàn trên máy).'
+          message: isAuth
+            ? 'Firebase từ chối quyền ghi. Kiểm tra Auth Token trong Cài đặt.'
+            : 'Chưa thể đồng bộ lên Cloud (đã lưu an toàn trên máy).'
         };
       }
     });
@@ -477,7 +479,6 @@ class CloudSyncEngine {
   // ---------------------------------------------------------------------------
   async syncAll({ forceFullCheck = false } = {}) {
     if (this.syncPromise) return this.syncPromise;
-
     this.syncPromise = this.enqueueTask(() => this._runSyncAll({ forceFullCheck })).finally(() => {
       this.syncPromise = null;
     });
@@ -492,61 +493,53 @@ class CloudSyncEngine {
     }
 
     this.updateStatus('syncing', 'Đang đồng bộ...');
-
     try {
-      // 1. Push pending offline mutations first
-      const flushRes = await this.flushOutbox();
+      const flushRes = state.readOnly
+        ? { flushed: 0, remaining: 0, failed: 0, cleared: false }
+        : await this.flushOutbox({ ignoreBackoff: forceFullCheck });
 
-      // 2. Fetch lightweight meta index, tombstones, resetAt, and shallow playbooks keys in parallel
-      // Shallow keys (~bytes) ensures devices still on legacy v1 writing only to playbooks/ are immediately detected!
       let cloudMetaMap = null;
       let cloudTombstones = null;
       let remoteResetAt = 0;
       let legacyIds = null;
 
       const tasks = [
-        this.fetchJson(PATH_PLAYBOOKS, {}, { shallow: 'true' }).then((d) => {
+        this.client.get(PATH_PLAYBOOKS, { shallow: 'true' }).then((d) => {
           legacyIds = d && typeof d === 'object' ? Object.keys(d) : [];
         })
       ];
       if (this.metaSupported) {
         tasks.push(
-          this.fetchJson(PATH_META).then((d) => { cloudMetaMap = d || {}; }).catch((e) => {
+          this.client.get(PATH_META).then((d) => { cloudMetaMap = d || {}; }).catch((e) => {
             if (!this.handleOptionalRuleError(e, 'meta')) throw e;
           })
         );
       }
       if (this.tombstonesSupported) {
         tasks.push(
-          this.fetchJson(PATH_TOMBSTONES).then((d) => { cloudTombstones = d || {}; }).catch((e) => {
-            if (!this.handleOptionalRuleError(e, 'tombstones')) {
-              cloudTombstones = {};
-            }
+          this.client.get(PATH_TOMBSTONES).then((d) => { cloudTombstones = d || {}; }).catch((e) => {
+            if (!this.handleOptionalRuleError(e, 'tombstones')) cloudTombstones = {};
           })
         );
       }
       if (this.resetAtSupported) {
         tasks.push(
-          this.fetchJson(PATH_RESET_AT).then((d) => { remoteResetAt = Number(d) || 0; }).catch((e) => {
-            if (!this.handleOptionalRuleError(e, 'resetAt')) {
-              remoteResetAt = 0;
-            }
+          this.client.get(PATH_RESET_AT).then((d) => { remoteResetAt = Number(d) || 0; }).catch((e) => {
+            if (!this.handleOptionalRuleError(e, 'resetAt')) remoteResetAt = 0;
           })
         );
       }
       await Promise.all(tasks);
 
-      const outboxList = await playbookDB.getOutbox();
-      const outboxIds = new Set(outboxList.map((o) => o.id));
-      let localList = await playbookDB.getAllMeta();
-      let localMap = new Map(localList.map((m) => [m.id, m]));
+      const outboxIds = new Set((await playbookDB.getOutbox()).map((o) => o.id));
+      let localMap = new Map((await playbookDB.getAllMeta()).map((m) => [m.id, m]));
       const localTombs = await playbookDB.getTombstonesMap();
       const remoteTombs = cloudTombstones || {};
       const lastResetAt = Number(await playbookDB.getSetting('last_reset_at', 0)) || 0;
 
       let changed = false;
 
-      // 2b. Apply remote Clear-All marker (`resetAt`) so offline devices never resurrect cleared data
+      // Apply remote Clear-All marker (`resetAt`)
       if (remoteResetAt > 0 && remoteResetAt > lastResetAt) {
         for (const [id, localMeta] of localMap.entries()) {
           if (outboxIds.has(id)) continue;
@@ -559,42 +552,39 @@ class CloudSyncEngine {
         await playbookDB.setSetting('last_reset_at', remoteResetAt);
       }
 
-      // 3. Reconcile any legacy playbooks missing from cloud meta index
+      // Discover any legacy playbooks missing from cloud meta index
       if (legacyIds && legacyIds.length > 0) {
         const metaKeys = new Set(cloudMetaMap ? Object.keys(cloudMetaMap) : []);
         const missingInMeta = legacyIds.filter((id) => !metaKeys.has(id));
-
         if (missingInMeta.length > 0) {
-          // Pull missing legacy records in small parallel batches (concurrency 3)
           const queue = [...missingInMeta];
           const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
             while (queue.length > 0) {
               const id = queue.shift();
               if (!id || outboxIds.has(id)) continue;
-
               const localTombAt = localTombs.get(id) || 0;
               const localMeta = localMap.get(id);
 
-              // Skip already up-to-date local record? We still want to backfill cloud meta if supported.
               let raw = null;
               try {
-                raw = await this.fetchJson(`${PATH_PLAYBOOKS}/${encodeURIComponent(id)}`, {}, {}, 25000);
-              } catch {
+                raw = await this.client.get(`${PATH_PLAYBOOKS}/${encodeURIComponent(id)}`, {}, 25000);
+              } catch (err) {
+                console.debug(`Không tải được legacy playbook ${id}:`, err?.message || err);
                 continue;
               }
               if (!raw || !raw.title) continue;
               const normalized = normalizePlaybook({ ...raw, id });
               if (!normalized) continue;
-
               if (localTombAt && localTombAt >= normalized.updatedAt) continue;
 
               if (!localMeta || normalized.updatedAt > localMeta.updatedAt) {
-                // Generate tiny thumbnails before saving so library grid looks crisp immediately
                 for (const key of FRAME_KEYS) {
                   if (normalized.frames[key].image && !normalized.frames[key].thumb) {
                     try {
                       normalized.frames[key].thumb = await generateThumbnail(normalized.frames[key].image);
-                    } catch {}
+                    } catch (err) {
+                      console.debug(`Lỗi tạo thumb legacy (${id}.${key}):`, err?.message || err);
+                    }
                   }
                 }
                 const saved = await playbookDB.saveFull(normalized, {
@@ -605,33 +595,13 @@ class CloudSyncEngine {
                 });
                 localMap.set(id, saved.meta);
                 changed = true;
-
-                if (this.metaSupported) {
-                  try {
-                    await this.fetchJson(`${PATH_META}/${encodeURIComponent(id)}`, {
-                      method: 'PUT',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify(stripThumbForSafeSize(saved.meta))
-                    });
-                  } catch (e) {
-                    this.handleOptionalRuleError(e, 'meta');
-                  }
-                }
-              } else if (this.metaSupported && localMeta) {
-                // Cloud legacy record exists & local is same/newer -> backfill meta index
-                if (localMeta.updatedAt > normalized.updatedAt) {
+                await this.writeMetaAndThumbs(saved.meta);
+              } else if (!state.readOnly && localMeta) {
+                if (localMeta.updatedAt > normalized.updatedAt && !localMeta.imagesStale) {
                   const fullLocal = await playbookDB.getFullById(id);
-                  if (fullLocal && !fullLocal.imagesStale) await this.pushUpsertNow(fullLocal);
+                  if (fullLocal) await this.pushUpsertNow(fullLocal);
                 } else {
-                  try {
-                    await this.fetchJson(`${PATH_META}/${encodeURIComponent(id)}`, {
-                      method: 'PUT',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify(stripThumbForSafeSize(localMeta))
-                    });
-                  } catch (e) {
-                    this.handleOptionalRuleError(e, 'meta');
-                  }
+                  await this.writeMetaAndThumbs(localMeta);
                 }
               }
             }
@@ -640,7 +610,7 @@ class CloudSyncEngine {
         }
       }
 
-      // 4. Reconcile fast meta map against local meta + tombstones (LWW)
+      // Reconcile cloud meta map against local meta + tombstones (LWW)
       if (cloudMetaMap && typeof cloudMetaMap === 'object') {
         for (const [id, rMeta] of Object.entries(cloudMetaMap)) {
           if (!rMeta || !id || outboxIds.has(id)) continue;
@@ -648,8 +618,7 @@ class CloudSyncEngine {
           const remoteUpdated = Number(remoteItem.updatedAt) || 0;
           const localTombAt = localTombs.get(id) || 0;
 
-          if (localTombAt && localTombAt >= remoteUpdated) {
-            // Local delete is newer -> re-apply delete on cloud
+          if (!state.readOnly && localTombAt && localTombAt >= remoteUpdated) {
             await this.pushDeleteNow(id, localTombAt);
             continue;
           }
@@ -661,7 +630,7 @@ class CloudSyncEngine {
               localMap.set(id, savedMeta);
               changed = true;
             }
-          } else if ((Number(localMeta.updatedAt) || 0) > remoteUpdated && !localMeta.imagesStale) {
+          } else if (!state.readOnly && (Number(localMeta.updatedAt) || 0) > remoteUpdated && !localMeta.imagesStale) {
             const fullLocal = await playbookDB.getFullById(id);
             if (fullLocal) {
               await this.pushUpsertNow(fullLocal);
@@ -671,7 +640,9 @@ class CloudSyncEngine {
         }
       }
 
-      // 5. Apply remote tombstones to local store
+      // Apply remote tombstones + best-effort prune stale remote tombstones (> 180 days)
+      const pruneCutoff = Date.now() - TOMBSTONE_MAX_AGE_MS;
+      let prunedRemote = 0;
       for (const [id, delAtRaw] of Object.entries(remoteTombs)) {
         if (!id || outboxIds.has(id)) continue;
         const deletedAt = Number(delAtRaw) || 0;
@@ -681,35 +652,29 @@ class CloudSyncEngine {
           localMap.delete(id);
           changed = true;
         }
+        if (!state.readOnly && this.tombstonesSupported && deletedAt > 0 && deletedAt < pruneCutoff && prunedRemote < 15) {
+          prunedRemote++;
+          this.client.delete(`${PATH_TOMBSTONES}/${encodeURIComponent(id)}`).catch(() => {});
+        }
       }
+      await playbookDB.pruneTombstones(TOMBSTONE_MAX_AGE_MS);
 
-      // 6. Push local items missing from cloud (and NOT tombstoned remotely)
-      // Fixes the old v1 bug where cloud being empty blocked local uploads!
-      const knownCloudIds = new Set([
-        ...(cloudMetaMap ? Object.keys(cloudMetaMap) : []),
-        ...(legacyIds || [])
-      ]);
+      // Push local items missing from cloud (unless read-only or tombstoned/reset)
+      const knownCloudIds = new Set([...(cloudMetaMap ? Object.keys(cloudMetaMap) : []), ...(legacyIds || [])]);
+      const effectiveResetAt = Math.max(remoteResetAt, lastResetAt);
 
       for (const [id, localMeta] of localMap.entries()) {
-        if (outboxIds.has(id)) continue;
-        if (knownCloudIds.has(id)) continue;
-
+        if (outboxIds.has(id) || knownCloudIds.has(id)) continue;
         const remoteTombAt = Number(remoteTombs[id]) || 0;
-        const effectiveResetAt = Math.max(remoteResetAt, lastResetAt);
         const itemUpdated = Number(localMeta.updatedAt) || 0;
 
         if ((remoteTombAt && remoteTombAt >= itemUpdated) || (effectiveResetAt && itemUpdated <= effectiveResetAt)) {
-          await playbookDB.deletePlaybook(id, {
-            fromRemote: true,
-            queueSync: false,
-            deletedAt: Math.max(remoteTombAt, effectiveResetAt)
-          });
+          await playbookDB.deletePlaybook(id, { fromRemote: true, queueSync: false, deletedAt: Math.max(remoteTombAt, effectiveResetAt) });
           changed = true;
           continue;
         }
 
-        // Only push if we actually have images (or item genuinely has no images)
-        if (!localMeta.imagesStale) {
+        if (!state.readOnly && !localMeta.imagesStale) {
           const fullLocal = await playbookDB.getFullById(id);
           if (fullLocal) {
             await this.pushUpsertNow(fullLocal);
@@ -719,13 +684,17 @@ class CloudSyncEngine {
         }
       }
 
-      // 7. Save sync timestamp & notify UI
       this.lastSyncAt = Date.now();
       await playbookDB.setSetting('last_sync_at', this.lastSyncAt);
 
       const finalOutbox = await playbookDB.getOutbox();
-      if (finalOutbox.length > 0) {
-        this.updateStatus('pending', `Chờ đồng bộ (${finalOutbox.length})`);
+      const failedCount = finalOutbox.filter((o) => o.failed).length;
+      if (state.readOnly) {
+        this.updateStatus('synced', 'Đã đồng bộ');
+      } else if (failedCount > 0) {
+        this.updateStatus('error', `Lỗi (${failedCount})`);
+      } else if (finalOutbox.length > 0) {
+        this.updateStatus('pending', `Chờ (${finalOutbox.length})`);
       } else {
         this.updateStatus('synced', 'Đã đồng bộ');
       }
@@ -736,9 +705,11 @@ class CloudSyncEngine {
 
       const finalCount = (await playbookDB.getAllMeta()).length;
       return {
-        ok: true,
+        ok: failedCount === 0,
         count: finalCount,
-        message: `Đã đồng bộ Cloud (${finalCount} mô hình)`
+        message: failedCount > 0
+          ? `Đồng bộ xong (${finalCount} mẫu) — còn ${failedCount} mục lỗi, kiểm tra Cài đặt.`
+          : `Đã đồng bộ Cloud (${finalCount} mô hình)`
       };
     } catch (err) {
       console.warn('Lỗi đồng bộ Firebase:', err);
@@ -755,37 +726,53 @@ class CloudSyncEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // LAZY FULL-IMAGE FETCH (ONLY WHEN OPENING DETAIL/EDITOR)
+  // LAZY THUMBNAILS (FROM `thumbs/` NODE) & FULL IMAGES (FROM `playbooks/`)
   // ---------------------------------------------------------------------------
+  async ensureThumbnails(ids = []) {
+    if (!this.thumbsSupported || !navigator.onLine || !ids.length) return;
+    const toFetch = ids.filter((id) => id && !this.inFlightThumbLoads.has(id)).slice(0, 12);
+    if (!toFetch.length) return;
+
+    for (const id of toFetch) this.inFlightThumbLoads.add(id);
+    let updatedAny = false;
+    try {
+      await Promise.all(toFetch.map(async (id) => {
+        try {
+          const thumbs = await this.client.get(`${PATH_THUMBS}/${encodeURIComponent(id)}`, {}, 10000);
+          if (thumbs && typeof thumbs === 'object') {
+            await playbookDB.updateThumbsOnly(id, thumbs);
+            updatedAny = true;
+          }
+        } catch (err) {
+          this.handleOptionalRuleError(err, 'thumbs');
+        } finally {
+          this.inFlightThumbLoads.delete(id);
+        }
+      }));
+    } finally {
+      if (updatedAny && this.onDataChange) {
+        this.onDataChange({ type: 'thumb' });
+      }
+    }
+  }
+
   async ensurePlaybookImages(id) {
     const meta = await playbookDB.getMetaById(id);
     if (!meta) return null;
 
     const existingImages = await playbookDB.getImagesById(id);
     const needsAnyImage = FRAME_KEYS.some((k) => meta.frames?.[k]?.hasImage && !existingImages?.frames?.[k]);
-
-    if (!meta.imagesStale && !needsAnyImage) {
-      return playbookDB.getFullById(id);
-    }
-
-    if (!navigator.onLine) {
-      return playbookDB.getFullById(id);
-    }
-
-    if (this.inFlightImageLoads.has(id)) {
-      return this.inFlightImageLoads.get(id);
-    }
+    if (!meta.imagesStale && !needsAnyImage) return playbookDB.getFullById(id);
+    if (!navigator.onLine) return playbookDB.getFullById(id);
+    if (this.inFlightImageLoads.has(id)) return this.inFlightImageLoads.get(id);
 
     const promise = (async () => {
       try {
         const pending = await playbookDB.getOutboxItem(id);
         const pendingChanged = new Set(pending?.op === 'patch' ? (pending.changedImageKeys || []) : []);
-        // If a full local upsert is waiting to be pushed, keep local images intact
-        if (pending?.op === 'upsert') {
-          return playbookDB.getFullById(id);
-        }
+        if (pending?.op === 'upsert') return playbookDB.getFullById(id);
 
-        const raw = await this.fetchJson(`${PATH_PLAYBOOKS}/${encodeURIComponent(id)}`, {}, {}, 30000);
+        const raw = await this.client.get(`${PATH_PLAYBOOKS}/${encodeURIComponent(id)}`, {}, 30000);
         if (!raw) return playbookDB.getFullById(id);
         const normalized = normalizePlaybook({ ...raw, id });
         if (!normalized) return playbookDB.getFullById(id);
@@ -802,13 +789,13 @@ class CloudSyncEngine {
           if (imgFrames[key] && !meta.frames?.[key]?.thumb) {
             try {
               thumbs[key] = await generateThumbnail(imgFrames[key]);
-            } catch {}
+            } catch (err) {
+              console.debug(`Không tạo được thumb khi tải ảnh (${id}.${key}):`, err?.message || err);
+            }
           }
         }
         await playbookDB.saveImagesOnly(id, imgFrames, normalized.updatedAt, Object.keys(thumbs).length ? thumbs : null);
-        if (this.onDataChange && Object.keys(thumbs).length) {
-          this.onDataChange({ type: 'thumb', id });
-        }
+        if (this.onDataChange && Object.keys(thumbs).length) this.onDataChange({ type: 'thumb', id });
         return playbookDB.getFullById(id);
       } catch (err) {
         console.warn(`Lỗi tải ảnh chi tiết (${id}):`, err);
@@ -823,14 +810,18 @@ class CloudSyncEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // SSE REALTIME LISTENER (LIGHTWEIGHT META CHANNEL — NO DOUBLE IMAGE DOWNLOAD)
+  // SSE REALTIME LISTENER (SERIALIZED THROUGH `_serialQueue`)
   // ---------------------------------------------------------------------------
   closeRealtimeListener() {
     if (this.activeSse) {
-      try { this.activeSse.close(); } catch {}
+      try {
+        this.activeSse.close();
+      } catch (err) {
+        // Ignore browser close errors during teardown
+        console.debug('SSE close skipped:', err?.message || err);
+      }
       this.activeSse = null;
     }
-    this.sseMode = 'none';
   }
 
   initRealtimeListener() {
@@ -838,107 +829,103 @@ class CloudSyncEngine {
     if (!navigator.onLine || !this.metaSupported) return;
 
     try {
-      const sseUrl = this.buildUrl(PATH_META);
+      const sseUrl = this.client.buildUrl(PATH_META);
       this.ignoreInitialSseRoot = true;
-      this.sseMode = 'meta';
       const es = new EventSource(sseUrl);
       this.activeSse = es;
 
-      const handleEvent = async (e) => {
-        try {
-          const payload = JSON.parse(e.data);
-          if (!payload) return;
+      const handleEvent = (e) => {
+        this.enqueueTask(async () => {
+          try {
+            const payload = JSON.parse(e.data);
+            if (!payload) return;
 
-          // Ignore the initial root snapshot right after opening (syncAll already fetched it)
-          if (payload.path === '/' && e.type === 'put' && this.ignoreInitialSseRoot) {
+            if (payload.path === '/' && e.type === 'put' && this.ignoreInitialSseRoot) {
+              this.ignoreInitialSseRoot = false;
+              return;
+            }
             this.ignoreInitialSseRoot = false;
-            return;
-          }
-          this.ignoreInitialSseRoot = false;
 
-          const outboxIds = new Set((await playbookDB.getOutbox()).map((o) => o.id));
-          let changed = false;
-          let affectedId = null;
+            const outboxIds = new Set((await playbookDB.getOutbox()).map((o) => o.id));
+            let changed = false;
+            let affectedId = null;
 
-          if (payload.path === '/') {
-            if (payload.data === null && e.type === 'put') {
-              // Confirm via clear-all only if no local outbox items exist
-              if (outboxIds.size === 0) {
-                let remoteReset = Date.now();
-                if (this.resetAtSupported) {
-                  try {
-                    const r = await this.fetchJson(PATH_RESET_AT);
-                    if (r) remoteReset = Number(r) || remoteReset;
-                  } catch (err2) {
-                    this.handleOptionalRuleError(err2, 'resetAt');
+            if (payload.path === '/') {
+              if (payload.data === null && e.type === 'put') {
+                // Reconcile safely via resetAt instead of guessing Date.now()
+                if (outboxIds.size === 0) {
+                  let remoteReset = 0;
+                  if (this.resetAtSupported) {
+                    try {
+                      remoteReset = Number(await this.client.get(PATH_RESET_AT)) || 0;
+                    } catch (err2) {
+                      this.handleOptionalRuleError(err2, 'resetAt');
+                    }
+                  }
+                  if (remoteReset > 0) {
+                    await playbookDB.clearAll({ fromRemote: true, queueSync: false });
+                    await playbookDB.setSetting('last_reset_at', remoteReset);
+                    changed = true;
                   }
                 }
-                await playbookDB.clearAll({ fromRemote: true, queueSync: false });
-                await playbookDB.setSetting('last_reset_at', remoteReset);
-                changed = true;
-              }
-            } else if (payload.data && typeof payload.data === 'object') {
-              for (const [id, rMeta] of Object.entries(payload.data)) {
-                if (!id || outboxIds.has(id)) continue;
-                if (rMeta === null) {
-                  await playbookDB.deletePlaybook(id, { fromRemote: true, queueSync: false });
-                  changed = true;
-                  affectedId = id;
-                } else {
-                  const local = await playbookDB.getMetaById(id);
-                  if (!local || (Number(rMeta.updatedAt) || 0) > (Number(local.updatedAt) || 0)) {
-                    await playbookDB.saveMetaFromRemote({ ...rMeta, id });
+              } else if (payload.data && typeof payload.data === 'object') {
+                for (const [id, rMeta] of Object.entries(payload.data)) {
+                  if (!id || outboxIds.has(id)) continue;
+                  if (rMeta === null) {
+                    await playbookDB.deletePlaybook(id, { fromRemote: true, queueSync: false });
                     changed = true;
                     affectedId = id;
+                  } else {
+                    const local = await playbookDB.getMetaById(id);
+                    if (!local || (Number(rMeta.updatedAt) || 0) > (Number(local.updatedAt) || 0)) {
+                      await playbookDB.saveMetaFromRemote({ ...rMeta, id });
+                      changed = true;
+                      affectedId = id;
+                    }
                   }
-                }
-              }
-            }
-          } else {
-            const parts = payload.path.replace(/^\/+/, '').split('/');
-            const id = parts[0];
-            if (!id || outboxIds.has(id)) return;
-            affectedId = id;
-
-            if (parts.length === 1) {
-              if (payload.data === null) {
-                await playbookDB.deletePlaybook(id, { fromRemote: true, queueSync: false });
-                changed = true;
-              } else if (typeof payload.data === 'object') {
-                const local = await playbookDB.getMetaById(id);
-                if (!local || (Number(payload.data.updatedAt) || 0) > (Number(local.updatedAt) || 0)) {
-                  await playbookDB.saveMetaFromRemote({ ...payload.data, id });
-                  changed = true;
                 }
               }
             } else {
-              // Sub-path patch/put -> fetch the single lightweight meta node
-              const singleMeta = await this.fetchJson(`${PATH_META}/${encodeURIComponent(id)}`);
-              if (singleMeta) {
-                await playbookDB.saveMetaFromRemote({ ...singleMeta, id });
-                changed = true;
+              const parts = payload.path.replace(/^\/+/, '').split('/');
+              const id = parts[0];
+              if (!id || outboxIds.has(id)) return;
+              affectedId = id;
+
+              if (parts.length === 1) {
+                if (payload.data === null) {
+                  await playbookDB.deletePlaybook(id, { fromRemote: true, queueSync: false });
+                  changed = true;
+                } else if (typeof payload.data === 'object') {
+                  const local = await playbookDB.getMetaById(id);
+                  if (!local || (Number(payload.data.updatedAt) || 0) > (Number(local.updatedAt) || 0)) {
+                    await playbookDB.saveMetaFromRemote({ ...payload.data, id });
+                    changed = true;
+                  }
+                }
+              } else {
+                const singleMeta = await this.client.get(`${PATH_META}/${encodeURIComponent(id)}`);
+                if (singleMeta) {
+                  await playbookDB.saveMetaFromRemote({ ...singleMeta, id });
+                  changed = true;
+                }
               }
             }
-          }
 
-          if (changed) {
-            this.lastSyncAt = Date.now();
-            this.updateStatus('synced', 'Đã đồng bộ');
-            if (this.onDataChange) {
-              this.onDataChange({ type: 'remote-update', id: affectedId });
+            if (changed) {
+              this.lastSyncAt = Date.now();
+              this.updateStatus('synced', 'Đã đồng bộ');
+              if (this.onDataChange) this.onDataChange({ type: 'remote-update', id: affectedId });
             }
+          } catch (err) {
+            console.warn('Lỗi xử lý SSE:', err);
           }
-        } catch (err) {
-          console.warn('Lỗi xử lý SSE:', err);
-        }
+        });
       };
 
       es.addEventListener('put', handleEvent);
       es.addEventListener('patch', handleEvent);
       es.onerror = () => {
-        if (!navigator.onLine) {
-          this.updateStatus('offline', 'Ngoại tuyến');
-        }
+        if (!navigator.onLine) this.updateStatus('offline', 'Ngoại tuyến');
       };
     } catch (err) {
       console.warn('Không thể khởi tạo SSE Firebase:', err);

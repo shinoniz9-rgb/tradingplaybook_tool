@@ -1,5 +1,5 @@
 /**
- * Trading Playbook - Cloud Settings, Security & Storage Optimization Modal
+ * Trading Playbook - Cloud Settings, Security, Share Link & Storage Optimization Modal
  */
 
 import { playbookDB } from '../db.js';
@@ -9,9 +9,16 @@ import { FRAME_KEYS, escapeHtml, formatBytes, formatDateTime } from './dom.js';
 import { icons } from './icons.js';
 import { showConfirmModal, showToast } from './modal.js';
 
-export async function openSettingsModal({ onAfterOptimize, onAfterConfigSave } = {}) {
+export async function openSettingsModal({ onAfterOptimize, onAfterConfigSave, onExportBackup } = {}) {
+  const prevFocus = document.activeElement;
   const cfg = cloudSync.getConfig();
   const stats = await playbookDB.getStorageStats();
+  const readOnlyUrl = (() => {
+    const u = new URL(window.location.href);
+    u.hash = '';
+    u.searchParams.set('view', '1');
+    return u.toString();
+  })();
 
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
@@ -20,7 +27,6 @@ export async function openSettingsModal({ onAfterOptimize, onAfterConfigSave } =
 
   const dialog = document.createElement('div');
   dialog.className = 'modal-dialog modal-dialog-lg';
-
   const quotaPct = stats.quotaTotal > 0 ? Math.min(100, (stats.quotaUsed / stats.quotaTotal) * 100).toFixed(1) : null;
 
   dialog.innerHTML = `
@@ -46,20 +52,28 @@ export async function openSettingsModal({ onAfterOptimize, onAfterConfigSave } =
             <span class="stat-tile-value">${formatBytes(stats.totalImageBytes)}</span>
           </div>
           <div class="stat-tile">
-            <span class="stat-tile-label">Chờ đồng bộ</span>
-            <span class="stat-tile-value ${stats.outboxCount > 0 ? 'text-warning' : ''}">${stats.outboxCount}</span>
+            <span class="stat-tile-label">Chờ / Lỗi sync</span>
+            <span class="stat-tile-value ${stats.failedOutboxCount > 0 ? 'text-danger' : (stats.outboxCount > 0 ? 'text-warning' : '')}">${stats.outboxCount}${stats.failedOutboxCount > 0 ? ` (${stats.failedOutboxCount} lỗi)` : ''}</span>
           </div>
         </div>
-        ${quotaPct !== null ? `<div class="settings-hint">Trình duyệt đang dùng ${formatBytes(stats.quotaUsed)} / ${formatBytes(stats.quotaTotal)} (${quotaPct}%).</div>` : ''}
-        <div class="settings-hint">Lần đồng bộ gần nhất: ${cfg.lastSyncAt ? formatDateTime(cfg.lastSyncAt) : 'Chưa đồng bộ'}</div>
+        ${quotaPct !== null ? `<div class="settings-hint">Trình duyệt đang dùng ${formatBytes(stats.quotaUsed)} / ${formatBytes(stats.quotaTotal)} (${quotaPct}%) • Lưu bền vững: <strong>${stats.persisted ? 'Đã bảo vệ' : 'Mặc định trình duyệt'}</strong>.</div>` : ''}
+        <div class="settings-hint">Đồng bộ gần nhất: ${cfg.lastSyncAt ? formatDateTime(cfg.lastSyncAt) : 'Chưa đồng bộ'} • Sao lưu JSON gần nhất: ${stats.lastBackupAt ? formatDateTime(stats.lastBackupAt) : 'Chưa ghi nhận'}</div>
 
         <div class="settings-actions-row">
           <button type="button" class="btn btn-secondary" id="btn-opt-images">
-            ${icons.sparkles(14)}<span>Nén & tối ưu ảnh cũ (${stats.largeImageCount} ảnh &gt; 350KB)</span>
+            ${icons.sparkles(14)}<span>Nén ảnh cũ (${stats.largeImageCount} ảnh &gt; 350KB)</span>
           </button>
+          <button type="button" class="btn btn-secondary" id="btn-quick-export">
+            ${icons.download(14)}<span>Xuất JSON ngay</span>
+          </button>
+          ${stats.outboxCount > 0 ? `
+            <button type="button" class="btn btn-secondary" id="btn-retry-outbox">
+              ${icons.sync(14)}<span>Thử đồng bộ lại (${stats.outboxCount})</span>
+            </button>
+          ` : ''}
           ${stats.legacyCount > 0 ? `
             <button type="button" class="btn btn-secondary" id="btn-clean-legacy">
-              ${icons.trash(14)}<span>Dọn bản sao v1 cũ (${stats.legacyCount})</span>
+              ${icons.trash(14)}<span>Dọn bản sao v1 (${stats.legacyCount})</span>
             </button>
           ` : ''}
         </div>
@@ -67,9 +81,20 @@ export async function openSettingsModal({ onAfterOptimize, onAfterConfigSave } =
       </section>
 
       <section class="settings-section">
+        <div class="settings-section-title">${icons.link(14)}<span>Chia sẻ link Chỉ xem</span></div>
+        <div class="settings-hint">
+          Link có <code>?view=1</code> sẽ ẩn toàn bộ nút Thêm / Sửa / Xóa / Cài đặt trên giao diện. <strong>Lưu ý bảo mật:</strong> để chặn tuyệt đối người hiểu kỹ thuật sửa dữ liệu trực tiếp qua Firebase URL, hãy khóa Firebase Security Rules (chỉ cho đọc công khai, ghi cần Auth Token).
+        </div>
+        <div class="share-link-row">
+          <input type="text" class="input-control" id="cfg-readonly-url" readonly value="${escapeHtml(readOnlyUrl)}">
+          <button type="button" class="btn btn-secondary" id="btn-copy-readonly">${icons.copy(14)}<span>Sao chép</span></button>
+        </div>
+      </section>
+
+      <section class="settings-section">
         <div class="settings-section-title">${icons.shield(14)}<span>Bảo mật Firebase Cloud (chỉ lưu trên thiết bị này)</span></div>
         <div class="settings-hint">
-          Token và URL tùy chỉnh chỉ lưu trong IndexedDB của máy này (không bao giờ đẩy lên GitHub). Nếu bạn khóa Firebase Rules, nhập Database Secret / ID Token tại đây.
+          Token và URL tùy chỉnh chỉ lưu trong IndexedDB của máy này (không bao giờ đẩy lên GitHub).
         </div>
         <div class="form-row">
           <label class="form-label" for="cfg-fb-url">URL Firebase tùy chỉnh (để trống dùng mặc định):</label>
@@ -89,6 +114,7 @@ export async function openSettingsModal({ onAfterOptimize, onAfterConfigSave } =
   const close = () => {
     document.removeEventListener('keydown', onKeyDown);
     backdrop.remove();
+    if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) prevFocus.focus();
   };
   const onKeyDown = (e) => {
     if (e.key === 'Escape') close();
@@ -99,7 +125,31 @@ export async function openSettingsModal({ onAfterOptimize, onAfterConfigSave } =
     if (e.target === backdrop) close();
   });
 
-  // Optimize existing oversized images -> crisp WebP + thumbnails
+  dialog.querySelector('#btn-quick-export')?.addEventListener('click', () => {
+    if (onExportBackup) onExportBackup();
+  });
+
+  dialog.querySelector('#btn-retry-outbox')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    await playbookDB.resetOutboxRetries();
+    const res = await cloudSync.notifyLocalMutation({ ignoreBackoff: true });
+    showToast(res.message, res.ok ? 'success' : 'error');
+    btn.disabled = false;
+    if (res.ok) btn.remove();
+  });
+
+  dialog.querySelector('#btn-copy-readonly')?.addEventListener('click', async () => {
+    const input = dialog.querySelector('#cfg-readonly-url');
+    try {
+      await navigator.clipboard.writeText(input.value);
+      showToast('Đã sao chép link Chỉ xem!', 'success');
+    } catch {
+      input.select();
+      showToast('Hãy nhấn Ctrl+C để sao chép link đã bôi đen', 'info');
+    }
+  });
+
   const btnOpt = dialog.querySelector('#btn-opt-images');
   const progressEl = dialog.querySelector('#opt-progress');
   btnOpt.addEventListener('click', async () => {
@@ -142,7 +192,9 @@ export async function openSettingsModal({ onAfterOptimize, onAfterConfigSave } =
                 f.thumb = out.thumb;
                 dirty = true;
               }
-            } catch {}
+            } catch (err) {
+              console.debug(`Bỏ qua ảnh lỗi khi nén (${pb.id}.${key}):`, err?.message || err);
+            }
           }
         }
 
@@ -156,14 +208,14 @@ export async function openSettingsModal({ onAfterOptimize, onAfterConfigSave } =
       if (processedCount > 0) cloudSync.notifyLocalMutation();
       if (onAfterOptimize) onAfterOptimize();
     } catch (err) {
-      progressEl.textContent = 'Có lỗi xảy ra khi tối ưu ảnh.';
-      showToast('Lỗi tối ưu ảnh', 'error');
+      console.error('Lỗi tối ưu ảnh:', err);
+      progressEl.textContent = err?.message || 'Có lỗi xảy ra khi tối ưu ảnh.';
+      showToast(err?.message || 'Lỗi tối ưu ảnh', 'error');
     } finally {
       btnOpt.disabled = false;
     }
   });
 
-  // Clean legacy v1 read-only safety store
   const btnCleanLegacy = dialog.querySelector('#btn-clean-legacy');
   if (btnCleanLegacy) {
     btnCleanLegacy.addEventListener('click', async () => {
@@ -181,7 +233,6 @@ export async function openSettingsModal({ onAfterOptimize, onAfterConfigSave } =
     });
   }
 
-  // Save Firebase config
   const btnSaveCfg = dialog.querySelector('#btn-save-cloud-cfg');
   btnSaveCfg.addEventListener('click', async () => {
     const urlOverride = dialog.querySelector('#cfg-fb-url').value.trim();

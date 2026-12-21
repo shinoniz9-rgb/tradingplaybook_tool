@@ -14,6 +14,7 @@ import { cloudSync } from '../sync.js';
 import {
   FRAME_KEYS,
   FRAME_ROLES,
+  debounce,
   escapeHtml,
   formatDate,
   getOutcomeClass,
@@ -22,7 +23,7 @@ import {
 } from '../ui/dom.js';
 import { icons } from '../ui/icons.js';
 
-export function createDetailView({ onBack, onEdit, onDuplicate, onDelete, onOpenLightbox, onNavigateId }) {
+export function createDetailView({ onBack, onEdit, onDuplicate, onDelete, onOpenLightbox, onUpgradeLightbox, onNavigateId }) {
   const detailTitle = document.getElementById('detail-title');
   const detailBadgePair = document.getElementById('detail-badge-pair');
   const detailBadgePosition = document.getElementById('detail-badge-position');
@@ -262,6 +263,7 @@ export function createDetailView({ onBack, onEdit, onDuplicate, onDelete, onOpen
         if (seq !== loadSeq || state.currentDetailId !== id || !fresh) return;
         state.currentDetail = fresh;
         renderFrames(fresh, { preferThumbFallback: true });
+        if (onUpgradeLightbox) onUpgradeLightbox(getLightboxItems());
       });
     }
 
@@ -321,9 +323,10 @@ export function createDetailView({ onBack, onEdit, onDuplicate, onDelete, onOpen
     });
   }
 
-  window.addEventListener('resize', () => {
+  const onDebouncedResize = debounce(() => {
     if (state.view === 'detail') setupFrameObserver();
-  });
+  }, 150);
+  window.addEventListener('resize', onDebouncedResize);
 
   return {
     init: async () => {

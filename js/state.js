@@ -1,9 +1,19 @@
 /**
- * Trading Playbook - Centralized State & Hash Router
- * Supports browser Back/Forward and iOS edge-swipe navigation without leaving the app.
+ * Trading Playbook - Centralized State, Read-Only Mode & Safe Hash Router
  */
 
+export function isReadOnlyMode() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const val = (params.get('view') || params.get('readonly') || params.get('mode') || '').toLowerCase();
+    return val === '1' || val === 'true' || val === 'view' || val === 'readonly';
+  } catch {
+    return false;
+  }
+}
+
 export const state = {
+  readOnly: isReadOnlyMode(),
   view: 'list', // 'list' | 'detail' | 'editor'
   playbooksMeta: [],
   filteredIds: [], // Current filtered & sorted IDs (drives Prev/Next review navigation)
@@ -25,7 +35,15 @@ export function parseHashRoute() {
 
   const parts = clean.split('/');
   const route = parts[0];
-  const id = parts[1] ? decodeURIComponent(parts.slice(1).join('/')) : null;
+  let id = null;
+  if (parts[1]) {
+    try {
+      id = decodeURIComponent(parts.slice(1).join('/'));
+    } catch {
+      // Malformed percent-encoding in shared URL — fall back safely instead of crashing
+      return { view: 'list', id: null };
+    }
+  }
 
   if (route === 'detail' && id) return { view: 'detail', id };
   if (route === 'edit' && id) return { view: 'editor', id };
@@ -49,4 +67,3 @@ export function setHash(view, id = null, replace = false) {
     history.pushState(null, '', target);
   }
 }
-

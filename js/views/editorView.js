@@ -1,14 +1,11 @@
 /**
  * Trading Playbook - Editor View (Create / Edit / Duplicate)
- * Features:
- * - In-memory image store (no huge base64 strings inside <input type="hidden">)
- * - Auto WebP compression + thumbnail generation with size savings feedback
- * - Drag-and-drop swap between frames (plus mobile swap selector)
- * - Unsaved changes guard
- * - Custom pairs datalist + R:R + Tags w/ quick suggestion chips
- * - Timeframe presets showing exact sequences & highlighting active match
- * - Clear 4-sided cyan focus ring for Ctrl+V paste target
- * - Mobile quick-jump frame tabs + sticky save bar
+ * v2.1 upgrades:
+ * - Paired timeframe selector for Frame 1 (Xu Hướng), e.g. "1D - H4"
+ * - Dynamic <option> generation from `TIMEFRAMES` (eliminates duplicate HTML options)
+ * - Duplicate mode now fetches full remote images via `ensurePlaybookImages()` (no silent blank copy)
+ * - Offline partial PATCH protection for missing remote images
+ * - Drag-and-drop swap between frames + Ctrl+S shortcut + unsaved-changes guard
  */
 
 import { playbookDB } from '../db.js';
@@ -21,12 +18,14 @@ import {
   FRAME_ROLES,
   PRESETS,
   SUGGESTED_TAGS,
+  TIMEFRAMES,
   escapeHtml,
   formatBytes,
   isSafeImageSrc,
-  parseTags
+  joinTimeframePair,
+  parseTags,
+  splitTimeframePair
 } from '../ui/dom.js';
-import { icons } from '../ui/icons.js';
 import { showConfirmModal, showToast } from '../ui/modal.js';
 
 export function createEditorView({ onSaved, onCancel }) {
@@ -44,12 +43,14 @@ export function createEditorView({ onSaved, onCancel }) {
   const presetsGroup = document.getElementById('presets-buttons-group');
   const editorMobileTabs = document.getElementById('editor-mobile-tabs');
 
+  const tf1a = document.getElementById('edit-tf-1a');
+  const tf1b = document.getElementById('edit-tf-1b');
+
   const btnCancelTop = document.getElementById('btn-editor-cancel');
   const btnCancelBottom = document.getElementById('btn-editor-cancel-bottom');
   const btnSubmitTop = document.getElementById('btn-editor-submit');
   const btnSubmitBottom = document.getElementById('btn-editor-submit-bottom');
 
-  // In-memory frame image state (replaces DOM hidden inputs)
   let frameImages = {
     f1: { image: '', thumb: '', sizeBytes: 0, ratioLabel: '', missingRemote: false, touched: false },
     f2: { image: '', thumb: '', sizeBytes: 0, ratioLabel: '', missingRemote: false, touched: false },
@@ -61,13 +62,36 @@ export function createEditorView({ onSaved, onCancel }) {
   let isSaving = false;
   let activeSwapMenuFrame = null;
 
-  function markDirty() {
-    state.editorDirty = true;
+  function populateTimeframeSelects() {
+    const optsHtml = TIMEFRAMES.map((tf) => `<option value="${tf}">${tf}</option>`).join('');
+    if (tf1a) tf1a.innerHTML = optsHtml;
+    if (tf1b) tf1b.innerHTML = `<option value="">—</option>${optsHtml}`;
+    for (let i = 2; i <= 4; i++) {
+      const el = document.getElementById(`edit-tf-${i}`);
+      if (el) el.innerHTML = optsHtml;
+    }
   }
 
-  function clearDirty() {
-    state.editorDirty = false;
+  function getFrameTimeframeValue(index) {
+    if (index === 1) {
+      return joinTimeframePair(tf1a?.value || '1D', tf1b?.value || '');
+    }
+    return document.getElementById(`edit-tf-${index}`)?.value || PRESETS.swing.tfs[index - 1];
   }
+
+  function setFrameTimeframeValue(index, value) {
+    if (index === 1) {
+      const [first, second] = splitTimeframePair(value);
+      if (tf1a) tf1a.value = TIMEFRAMES.includes(first) ? first : '1D';
+      if (tf1b) tf1b.value = second && TIMEFRAMES.includes(second) ? second : '';
+      return;
+    }
+    const sel = document.getElementById(`edit-tf-${index}`);
+    if (sel && TIMEFRAMES.includes(value)) sel.value = value;
+  }
+
+  function markDirty() { state.editorDirty = true; }
+  function clearDirty() { state.editorDirty = false; }
 
   function updatePairDatalist() {
     const pairSet = new Set(DEFAULT_PAIRS);
@@ -86,13 +110,13 @@ export function createEditorView({ onSaved, onCancel }) {
     presetsGroup.innerHTML = Object.entries(PRESETS).map(([key, cfg]) => `
       <button type="button" class="btn-preset" data-preset="${key}">
         <span class="preset-name">${escapeHtml(cfg.label)}</span>
-        <span class="preset-tfs">${cfg.tfs.join(' / ')}</span>
+        <span class="preset-tfs">${escapeHtml(cfg.tfs.join(' / '))}</span>
       </button>
     `).join('');
   }
 
   function highlightMatchingPreset() {
-    const current = [1, 2, 3, 4].map((i) => document.getElementById(`edit-tf-${i}`).value);
+    const current = [1, 2, 3, 4].map((i) => getFrameTimeframeValue(i));
     presetsGroup?.querySelectorAll('.btn-preset').forEach((btn) => {
       const p = PRESETS[btn.dataset.preset];
       const match = p && p.tfs.every((tf, idx) => tf === current[idx]);
@@ -110,8 +134,7 @@ export function createEditorView({ onSaved, onCancel }) {
   }
 
   function updateFramePreviewUi(frameIndex) {
-    const key = `f${frameIndex}`;
-    const data = frameImages[key];
+    const data = frameImages[`f${frameIndex}`];
     const idleState = document.getElementById(`upload-idle-${frameIndex}`);
     const previewState = document.getElementById(`upload-preview-${frameIndex}`);
     const previewImg = document.getElementById(`preview-img-${frameIndex}`);
@@ -119,7 +142,6 @@ export function createEditorView({ onSaved, onCancel }) {
     const swapBtn = document.getElementById(`btn-swap-img-${frameIndex}`);
     const dropzone = document.getElementById(`dropzone-${frameIndex}`);
 
-    // Show unambiguous badge if full-res image wasn't loaded (offline/stale) so user knows it is protected
     let protBadge = dropzone?.querySelector('.protected-img-badge');
     if (data.missingRemote) {
       if (!protBadge && dropzone) {
@@ -198,7 +220,6 @@ export function createEditorView({ onSaved, onCancel }) {
 
     const dropzone = document.getElementById(`dropzone-${frameIndex}`);
     dropzone?.classList.add('is-processing');
-
     try {
       const out = await processChartImage(fileOrUrl, { skipFullIfSmaller: false });
       const savedPct = out.originalBytes > out.compressedBytes
@@ -209,9 +230,7 @@ export function createEditorView({ onSaved, onCancel }) {
         image: out.image,
         thumb: out.thumb,
         sizeBytes: out.compressedBytes,
-        ratioLabel: savedPct >= 10
-          ? `${formatBytes(out.compressedBytes)} (-${savedPct}%)`
-          : formatBytes(out.compressedBytes),
+        ratioLabel: savedPct >= 10 ? `${formatBytes(out.compressedBytes)} (-${savedPct}%)` : formatBytes(out.compressedBytes),
         missingRemote: false,
         touched: true
       };
@@ -235,10 +254,7 @@ export function createEditorView({ onSaved, onCancel }) {
   function applyPreset(presetKey, announce = true) {
     const preset = PRESETS[presetKey];
     if (!preset) return;
-    for (let i = 1; i <= 4; i++) {
-      const select = document.getElementById(`edit-tf-${i}`);
-      if (select) select.value = preset.tfs[i - 1];
-    }
+    for (let i = 1; i <= 4; i++) setFrameTimeframeValue(i, preset.tfs[i - 1]);
     highlightMatchingPreset();
     if (announce) {
       markDirty();
@@ -277,7 +293,7 @@ export function createEditorView({ onSaved, onCancel }) {
       let protectedCount = 0;
       for (let i = 1; i <= 4; i++) {
         const f = item.frames?.[`f${i}`] || {};
-        if (f.timeframe) document.getElementById(`edit-tf-${i}`).value = f.timeframe;
+        setFrameTimeframeValue(i, f.timeframe || PRESETS.swing.tfs[i - 1]);
         document.getElementById(`edit-note-${i}`).value = f.note || '';
         const isMissingRemote = Boolean(f.hasImage && !f.image);
         if (isMissingRemote) protectedCount++;
@@ -295,29 +311,39 @@ export function createEditorView({ onSaved, onCancel }) {
         showToast(`Chưa tải được ${protectedCount} ảnh gốc — ảnh cũ trên Cloud sẽ được bảo vệ khi lưu`, 'info', { duration: 4800 });
       }
     } else if (mode === 'duplicate' && duplicateFrom) {
+      // Ensure full images are fetched before cloning so offline/stale setups never clone empty images!
+      const source = duplicateFrom.id
+        ? (await cloudSync.ensurePlaybookImages(duplicateFrom.id) || duplicateFrom)
+        : duplicateFrom;
+
       state.editingId = null;
       heading.textContent = 'Nhân Bản Mô Hình';
       editIdInput.value = '';
-      editTitle.value = `${duplicateFrom.title || 'Mô hình'} (Bản sao)`;
-      editPair.value = duplicateFrom.pair || 'XAU';
-      editPosition.value = duplicateFrom.position || 'BUY';
+      editTitle.value = `${source.title || 'Mô hình'} (Bản sao)`;
+      editPair.value = source.pair || 'XAU';
+      editPosition.value = source.position || 'BUY';
       editOutcome.value = 'Quan sát';
-      editRr.value = duplicateFrom.rr || '';
-      editTags.value = Array.isArray(duplicateFrom.tags) ? duplicateFrom.tags.join(', ') : '';
+      editRr.value = source.rr || '';
+      editTags.value = Array.isArray(source.tags) ? source.tags.join(', ') : '';
 
+      let missingCount = 0;
       for (let i = 1; i <= 4; i++) {
-        const f = duplicateFrom.frames?.[`f${i}`] || {};
-        if (f.timeframe) document.getElementById(`edit-tf-${i}`).value = f.timeframe;
+        const f = source.frames?.[`f${i}`] || {};
+        setFrameTimeframeValue(i, f.timeframe || PRESETS.swing.tfs[i - 1]);
         document.getElementById(`edit-note-${i}`).value = f.note || '';
+        if (f.hasImage && !f.image) missingCount++;
         frameImages[`f${i}`] = {
           image: f.image || '',
-          thumb: f.thumb || '',
-          sizeBytes: f.sizeBytes || 0,
-          ratioLabel: f.sizeBytes ? formatBytes(f.sizeBytes) : '',
+          thumb: f.image ? (f.thumb || '') : '',
+          sizeBytes: f.image ? (f.sizeBytes || 0) : 0,
+          ratioLabel: f.image && f.sizeBytes ? formatBytes(f.sizeBytes) : '',
           missingRemote: false,
           touched: Boolean(f.image)
         };
         updateFramePreviewUi(i);
+      }
+      if (missingCount > 0) {
+        showToast(`Cảnh báo: có ${missingCount} ảnh gốc chưa tải được khi ngoại tuyến nên chưa thể nhân bản ảnh đó.`, 'error', { duration: 5500 });
       }
     } else {
       state.editingId = null;
@@ -363,7 +389,7 @@ export function createEditorView({ onSaved, onCancel }) {
 
   async function handleSubmit(e) {
     e.preventDefault();
-    if (isSaving) return;
+    if (isSaving || state.readOnly) return;
 
     const title = editTitle.value.trim();
     if (!title) {
@@ -390,7 +416,7 @@ export function createEditorView({ onSaved, onCancel }) {
 
       frames[key] = {
         role: FRAME_ROLES[key],
-        timeframe: document.getElementById(`edit-tf-${idx}`).value,
+        timeframe: getFrameTimeframeValue(idx),
         image: imgData.image || '',
         thumb: imgData.thumb || '',
         hasImage: Boolean(imgData.image || imgData.missingRemote),
@@ -414,17 +440,12 @@ export function createEditorView({ onSaved, onCancel }) {
     try {
       const saveResult = (playbook.id && protectedFrames.length > 0)
         ? await playbookDB.savePartialUpdate(playbook, { protectedFrames, changedImageKeys })
-        : await playbookDB.saveFull(playbook, {
-            preserveTimestamp: false,
-            fromRemote: false,
-            queueSync: true
-          });
+        : await playbookDB.saveFull(playbook, { preserveTimestamp: false, fromRemote: false, queueSync: true });
       const { full } = saveResult;
       clearDirty();
 
-      // Push immediately in background; honest toast if offline/error
       cloudSync.notifyLocalMutation().then((res) => {
-        if (!res.ok && !res.offline) {
+        if (!res.ok && !res.offline && !res.readOnly) {
           showToast(res.message, 'error', { duration: 4200 });
         }
       });
@@ -436,7 +457,7 @@ export function createEditorView({ onSaved, onCancel }) {
       onSaved(full.id);
     } catch (err) {
       console.error('Lỗi khi lưu mô hình:', err);
-      showToast('Lỗi khi lưu vào cơ sở dữ liệu máy', 'error');
+      showToast(err?.message || 'Lỗi khi lưu vào cơ sở dữ liệu máy', 'error', { duration: 5000 });
     } finally {
       setSavingState(false);
     }
@@ -467,12 +488,10 @@ export function createEditorView({ onSaved, onCancel }) {
       e.stopPropagation();
       const targetBtn = e.target.closest('.swap-popover-item');
       if (targetBtn) {
-        const target = parseInt(targetBtn.dataset.target, 10);
-        swapFrames(frameIndex, target);
+        swapFrames(frameIndex, parseInt(targetBtn.dataset.target, 10));
         closeSwapPopover();
       }
     });
-
     btn.parentElement.appendChild(pop);
   }
 
@@ -482,17 +501,12 @@ export function createEditorView({ onSaved, onCancel }) {
     const previewImg = document.getElementById(`preview-img-${frameIndex}`);
     const swapBtn = document.getElementById(`btn-swap-img-${frameIndex}`);
 
-    dropzone.addEventListener('focusin', () => {
-      lastFocusedFrame = frameIndex;
-    });
-
+    dropzone.addEventListener('focusin', () => { lastFocusedFrame = frameIndex; });
     dropzone.addEventListener('click', (e) => {
       lastFocusedFrame = frameIndex;
-      if (e.target.closest('.btn-file-pick') || e.target.closest('.btn-change-img')) {
-        fileInput.click();
-      } else if (e.target.closest('.btn-remove-img')) {
-        clearFrameImage(frameIndex);
-      } else if (e.target.closest('.btn-swap-img')) {
+      if (e.target.closest('.btn-file-pick') || e.target.closest('.btn-change-img')) fileInput.click();
+      else if (e.target.closest('.btn-remove-img')) clearFrameImage(frameIndex);
+      else if (e.target.closest('.btn-swap-img')) {
         e.stopPropagation();
         openSwapPopover(swapBtn, frameIndex);
       } else {
@@ -501,12 +515,9 @@ export function createEditorView({ onSaved, onCancel }) {
     });
 
     fileInput.addEventListener('change', () => {
-      if (fileInput.files && fileInput.files[0]) {
-        handleImageFile(fileInput.files[0], frameIndex);
-      }
+      if (fileInput.files?.[0]) handleImageFile(fileInput.files[0], frameIndex);
     });
 
-    // Enable dragging preview image to swap frames
     if (previewImg) {
       previewImg.draggable = true;
       previewImg.addEventListener('dragstart', (e) => {
@@ -529,43 +540,30 @@ export function createEditorView({ onSaved, onCancel }) {
 
     dropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
-      if (dragSourceFrame && dragSourceFrame !== frameIndex) {
-        dropzone.classList.add('drag-swap-target');
-      } else {
-        dropzone.classList.add('dragover');
-      }
+      dropzone.classList.add(dragSourceFrame && dragSourceFrame !== frameIndex ? 'drag-swap-target' : 'dragover');
     });
-
     dropzone.addEventListener('dragleave', () => {
       dropzone.classList.remove('dragover', 'drag-swap-target');
     });
-
     dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
       dropzone.classList.remove('dragover', 'drag-swap-target');
-
-      const srcFrameAttr = e.dataTransfer?.getData('text/x-playbook-frame');
-      const srcFrame = srcFrameAttr ? parseInt(srcFrameAttr, 10) : dragSourceFrame;
+      const srcAttr = e.dataTransfer?.getData('text/x-playbook-frame');
+      const srcFrame = srcAttr ? parseInt(srcAttr, 10) : dragSourceFrame;
       if (srcFrame && srcFrame !== frameIndex) {
         swapFrames(srcFrame, frameIndex);
         dragSourceFrame = null;
         return;
       }
-
-      if (e.dataTransfer?.files && e.dataTransfer.files[0]) {
-        handleImageFile(e.dataTransfer.files[0], frameIndex);
-      }
+      if (e.dataTransfer?.files?.[0]) handleImageFile(e.dataTransfer.files[0], frameIndex);
     });
   }
 
-  // Global form events
   form.addEventListener('submit', handleSubmit);
-
   form.addEventListener('input', (e) => {
     if (e.target.id === 'edit-tags') renderTagChips();
     markDirty();
   });
-
   form.addEventListener('change', (e) => {
     if (e.target.classList.contains('tf-select')) highlightMatchingPreset();
     markDirty();
@@ -589,45 +587,34 @@ export function createEditorView({ onSaved, onCancel }) {
     markDirty();
   });
 
-  // Mobile quick jump tabs in Editor
   editorMobileTabs?.addEventListener('click', (e) => {
     const btn = e.target.closest('.m-tab-btn');
     if (!btn) return;
     const idx = parseInt(btn.dataset.frameIndex, 10);
-    editorMobileTabs.querySelectorAll('.m-tab-btn').forEach((b) => {
-      b.classList.toggle('active', b === btn);
-    });
-    const box = document.getElementById(`edit-box-${idx}`);
-    if (box) box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    editorMobileTabs.querySelectorAll('.m-tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    document.getElementById(`edit-box-${idx}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
 
   const handleCancelClick = async () => {
-    const ok = await confirmDiscardIfDirty();
-    if (!ok) return;
+    if (!(await confirmDiscardIfDirty())) return;
     clearDirty();
     onCancel();
   };
-
   btnCancelTop?.addEventListener('click', handleCancelClick);
   btnCancelBottom?.addEventListener('click', handleCancelClick);
-
   document.addEventListener('click', () => closeSwapPopover());
 
   for (let i = 1; i <= 4; i++) setupDropzone(i);
 
-  // Unified paste listener (only active in Editor view)
   document.addEventListener('paste', (e) => {
-    if (state.view !== 'editor') return;
+    if (state.view !== 'editor' || state.readOnly) return;
     const activeEl = document.activeElement;
-    if (activeEl && (activeEl.tagName === 'TEXTAREA' || (activeEl.tagName === 'INPUT' && activeEl.type === 'text'))) {
-      return;
-    }
-
+    if (activeEl && (activeEl.tagName === 'TEXTAREA' || (activeEl.tagName === 'INPUT' && activeEl.type === 'text'))) return;
     const items = e.clipboardData?.items;
     if (!items) return;
     let imageFile = null;
     for (const item of items) {
-      if (item.type && item.type.startsWith('image/')) {
+      if (item.type?.startsWith('image/')) {
         imageFile = item.getAsFile();
         break;
       }
@@ -637,11 +624,10 @@ export function createEditorView({ onSaved, onCancel }) {
     e.preventDefault();
     let targetFrame = null;
     const focused = document.querySelector('.upload-dropzone:focus, .upload-dropzone:focus-within');
-    if (focused) {
-      targetFrame = parseInt(focused.id.replace('dropzone-', ''), 10);
-    } else {
+    if (focused) targetFrame = parseInt(focused.id.replace('dropzone-', ''), 10);
+    else {
       for (let f = 1; f <= 4; f++) {
-        if (!frameImages[`f${f}`].image) {
+        if (!frameImages[`f${f}`].image && !frameImages[`f${f}`].missingRemote) {
           targetFrame = f;
           break;
         }
@@ -651,20 +637,15 @@ export function createEditorView({ onSaved, onCancel }) {
     handleImageFile(imageFile, targetFrame);
   });
 
-  // Keyboard shortcut: Ctrl+S / Cmd+S saves immediately while editing
   document.addEventListener('keydown', (e) => {
-    if (state.view !== 'editor') return;
+    if (state.view !== 'editor' || state.readOnly) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      if (!isSaving && typeof form.requestSubmit === 'function') {
-        form.requestSubmit();
-      } else if (!isSaving) {
-        handleSubmit(e);
-      }
+      if (!isSaving && typeof form.requestSubmit === 'function') form.requestSubmit();
+      else if (!isSaving) handleSubmit(e);
     }
   });
 
-  // Warn before closing browser tab with unsaved edits
   window.addEventListener('beforeunload', (e) => {
     if (state.view === 'editor' && state.editorDirty) {
       e.preventDefault();
@@ -674,6 +655,7 @@ export function createEditorView({ onSaved, onCancel }) {
 
   return {
     init: async () => {
+      populateTimeframeSelects();
       const savedPairs = await playbookDB.getSetting('custom_pairs', []);
       state.customPairs = Array.isArray(savedPairs) ? savedPairs : [];
       renderPresetButtons();
@@ -683,4 +665,3 @@ export function createEditorView({ onSaved, onCancel }) {
     clearDirty
   };
 }
-

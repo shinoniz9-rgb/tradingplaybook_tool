@@ -1,11 +1,13 @@
 /**
  * Trading Playbook - Library List View
- * Features: fast meta-only rendering, debounced search, dynamic pairs, sort,
- * reset filters, mini-stats (Winrate), Event Delegation, scroll restoration.
+ * Features: fast meta-only rendering, pagination ("Hiện thêm"), lazy cloud thumbnails,
+ * debounced search, dynamic pairs, sort, reset filters, mini-stats, Event Delegation,
+ * and preserved DOM fingerprint on back-swipe (zero iOS Safari blank paint).
  */
 
 import { playbookDB } from '../db.js';
 import { state } from '../state.js';
+import { cloudSync } from '../sync.js';
 import {
   FRAME_KEYS,
   debounce,
@@ -17,15 +19,13 @@ import {
 } from '../ui/dom.js';
 import { icons } from '../ui/icons.js';
 
-const OUTCOME_SORT_ORDER = {
-  'Thắng': 1,
-  'Hòa': 2,
-  'Quan sát': 3,
-  'Thua': 4
-};
+const PAGE_SIZE = 30;
+const OUTCOME_SORT_ORDER = { 'Thắng': 1, 'Hòa': 2, 'Quan sát': 3, 'Thua': 4 };
 
 export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
   const container = document.getElementById('playbooks-container');
+  const loadMoreWrap = document.getElementById('list-load-more-wrap');
+  const btnLoadMore = document.getElementById('btn-load-more');
   const emptyState = document.getElementById('empty-state');
   const emptyTitle = document.getElementById('empty-title');
   const emptyDesc = document.getElementById('empty-desc');
@@ -39,6 +39,17 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
   const filterOutcome = document.getElementById('filter-outcome');
   const filterSort = document.getElementById('filter-sort');
   const btnResetFilters = document.getElementById('btn-reset-filters');
+
+  let visibleLimit = PAGE_SIZE;
+  let lastMetaFingerprint = null;
+
+  function computeMetaFingerprint(list) {
+    return list.map((m) => {
+      const f = m.frames || {};
+      const sig = FRAME_KEYS.map((k) => `${f[k]?.timeframe || ''}:${f[k]?.hasImage ? 1 : 0}:${(f[k]?.thumb || '').length}`).join(',');
+      return `${m.id}:${m.updatedAt || 0}:${m.title || ''}:${m.pair || ''}:${m.position || ''}:${m.outcome || ''}:${m.rr || ''}:${(m.tags || []).join(',')}:${sig}`;
+    }).join('|');
+  }
 
   function updatePairOptions() {
     const prev = filterPair.value || 'ALL';
@@ -137,9 +148,12 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
 
     if (items.length === 0) {
       emptyState.classList.remove('hidden');
+      loadMoreWrap?.classList.add('hidden');
       if (state.playbooksMeta.length === 0) {
         emptyTitle.textContent = 'Chưa có mô hình nào';
-        emptyDesc.textContent = 'Hãy thêm mô hình đầu tiên của bạn để bắt đầu lưu trữ và ôn tập đa khung thời gian.';
+        emptyDesc.textContent = state.readOnly
+          ? 'Thư viện hiện chưa có mô hình nào.'
+          : 'Hãy thêm mô hình đầu tiên của bạn để bắt đầu lưu trữ và ôn tập đa khung thời gian.';
       } else {
         emptyTitle.textContent = 'Không tìm thấy mô hình phù hợp';
         emptyDesc.textContent = 'Thử đổi từ khóa tìm kiếm hoặc bấm "Đặt lại lọc" để xem toàn bộ thư viện.';
@@ -148,16 +162,24 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
     }
 
     emptyState.classList.add('hidden');
-    const frag = document.createDocumentFragment();
+    const visibleItems = items.slice(0, visibleLimit);
+    const remaining = items.length - visibleItems.length;
+    if (loadMoreWrap && btnLoadMore) {
+      loadMoreWrap.classList.toggle('hidden', remaining <= 0);
+      if (remaining > 0) btnLoadMore.textContent = `Hiện thêm ${Math.min(PAGE_SIZE, remaining)} / ${remaining} mô hình`;
+    }
 
-    for (const item of items) {
+    const frag = document.createDocumentFragment();
+    const missingThumbIds = [];
+
+    for (const item of visibleItems) {
       const card = document.createElement('article');
       card.className = 'playbook-summary-card';
       card.dataset.id = item.id;
       card.tabIndex = 0;
       card.setAttribute('role', 'button');
 
-      const f1 = item.frames?.f1?.timeframe || '1D';
+      const f1 = item.frames?.f1?.timeframe || '1D - H4';
       const f2 = item.frames?.f2?.timeframe || 'H4';
       const f3 = item.frames?.f3?.timeframe || 'H1';
       const f4 = item.frames?.f4?.timeframe || 'M15';
@@ -169,6 +191,7 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
       const tags = Array.isArray(item.tags) ? item.tags.slice(0, 3) : [];
       const extraTagCount = Array.isArray(item.tags) && item.tags.length > 3 ? item.tags.length - 3 : 0;
 
+      let needsRemoteThumb = false;
       const cellsHtml = FRAME_KEYS.map((key, idx) => {
         const f = item.frames?.[key];
         const thumbAttr = safeImageAttr(f?.thumb || '');
@@ -176,10 +199,21 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
           return `<div class="mini-preview-cell"><img src="${thumbAttr}" alt="Khung ${idx + 1}" class="mini-preview-img" decoding="async"></div>`;
         }
         if (f?.hasImage) {
+          needsRemoteThumb = true;
           return `<div class="mini-preview-cell"><div class="mini-preview-empty mini-preview-loading">IMG</div></div>`;
         }
         return `<div class="mini-preview-cell"><div class="mini-preview-empty">F${idx + 1}</div></div>`;
       }).join('');
+      if (needsRemoteThumb) missingThumbIds.push(item.id);
+
+      const editButtons = state.readOnly ? '' : `
+        <button class="btn-card-action write-action" data-action="edit" data-id="${safeId}" type="button" title="Chỉnh sửa">
+          ${icons.edit(13)}<span>Sửa</span>
+        </button>
+        <button class="btn-card-action danger write-action" data-action="delete" data-id="${safeId}" type="button" title="Xóa mô hình">
+          ${icons.trash(13)}<span>Xóa</span>
+        </button>
+      `;
 
       card.innerHTML = `
         <div class="card-top-badges">
@@ -197,9 +231,7 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
           ${extraTagCount > 0 ? `<span class="tag-chip-mini tag-more">+${extraTagCount}</span>` : ''}
         </div>
 
-        <div class="card-mini-preview">
-          ${cellsHtml}
-        </div>
+        <div class="card-mini-preview">${cellsHtml}</div>
 
         <div class="card-footer">
           <span class="card-date">${escapeHtml(formatDate(item.updatedAt))}</span>
@@ -207,12 +239,7 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
             <button class="btn-card-action" data-action="view" data-id="${safeId}" type="button" title="Xem chi tiết">
               ${icons.eye(13)}<span>Xem</span>
             </button>
-            <button class="btn-card-action" data-action="edit" data-id="${safeId}" type="button" title="Chỉnh sửa">
-              ${icons.edit(13)}<span>Sửa</span>
-            </button>
-            <button class="btn-card-action danger" data-action="delete" data-id="${safeId}" type="button" title="Xóa mô hình">
-              ${icons.trash(13)}<span>Xóa</span>
-            </button>
+            ${editButtons}
           </div>
         </div>
       `;
@@ -221,19 +248,15 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
     }
 
     container.appendChild(frag);
+
+    // Lazily fetch missing preview thumbnails from `thumbs/` node (keeps `meta/` text-only)
+    if (missingThumbIds.length > 0) {
+      cloudSync.ensureThumbnails(missingThumbIds);
+    }
   }
 
-  let lastMetaFingerprint = null;
-
-  function computeMetaFingerprint(list) {
-    return list.map((m) => {
-      const f = m.frames || {};
-      const sig = FRAME_KEYS.map((k) => `${f[k]?.timeframe || ''}:${f[k]?.hasImage ? 1 : 0}:${(f[k]?.thumb || '').length}`).join(',');
-      return `${m.id}:${m.updatedAt || 0}:${m.title || ''}:${m.pair || ''}:${m.position || ''}:${m.outcome || ''}:${m.rr || ''}:${(m.tags || []).join(',')}:${sig}`;
-    }).join('|');
-  }
-
-  function render() {
+  function render({ resetPagination = false } = {}) {
+    if (resetPagination) visibleLimit = PAGE_SIZE;
     updatePairOptions();
     const filtered = getFilteredAndSorted();
     state.filteredIds = filtered.map((x) => x.id);
@@ -248,13 +271,12 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
     const nextFp = computeMetaFingerprint(nextMeta);
     state.playbooksMeta = nextMeta;
 
-    // Avoid tearing down & rebuilding identical DOM on back-swipe (prevents iOS Safari blank repaint)
+    // Avoid rebuilding identical DOM on back-swipe (prevents iOS Safari blank repaint)
     if (!force && nextFp === lastMetaFingerprint && (container.children.length > 0 || nextMeta.length === 0)) {
       return;
     }
-
     lastMetaFingerprint = nextFp;
-    render();
+    render({ resetPagination: false });
   }
 
   function resetFilters() {
@@ -263,10 +285,9 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
     filterPair.value = 'ALL';
     filterPosition.value = 'ALL';
     filterOutcome.value = 'ALL';
-    render();
+    render({ resetPagination: true });
   }
 
-  // Event delegation (single listener instead of 4 * N listeners!)
   container.addEventListener('click', (e) => {
     const actionBtn = e.target.closest('.btn-card-action');
     if (actionBtn) {
@@ -274,18 +295,15 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
       const id = actionBtn.dataset.id;
       const action = actionBtn.dataset.action;
       if (action === 'view') onOpenDetail(id);
-      else if (action === 'edit') onOpenEditor(id);
-      else if (action === 'delete') {
+      else if (action === 'edit' && !state.readOnly) onOpenEditor(id);
+      else if (action === 'delete' && !state.readOnly) {
         const meta = state.playbooksMeta.find((x) => x.id === id);
         onDelete(id, meta?.title || '');
       }
       return;
     }
-
     const card = e.target.closest('.playbook-summary-card');
-    if (card && card.dataset.id) {
-      onOpenDetail(card.dataset.id);
-    }
+    if (card && card.dataset.id) onOpenDetail(card.dataset.id);
   });
 
   container.addEventListener('keydown', (e) => {
@@ -298,7 +316,12 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
     }
   });
 
-  const debouncedRender = debounce(render, 150);
+  btnLoadMore?.addEventListener('click', () => {
+    visibleLimit += PAGE_SIZE;
+    render({ resetPagination: false });
+  });
+
+  const debouncedRender = debounce(() => render({ resetPagination: true }), 150);
 
   filterSearch.addEventListener('input', () => {
     btnClearSearch.classList.toggle('hidden', !filterSearch.value);
@@ -309,19 +332,19 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
     filterSearch.value = '';
     btnClearSearch.classList.add('hidden');
     debouncedRender.cancel();
-    render();
+    render({ resetPagination: true });
     filterSearch.focus();
   });
 
-  filterPair.addEventListener('change', render);
-  filterPosition.addEventListener('change', render);
-  filterOutcome.addEventListener('change', render);
+  filterPair.addEventListener('change', () => render({ resetPagination: true }));
+  filterPosition.addEventListener('change', () => render({ resetPagination: true }));
+  filterOutcome.addEventListener('change', () => render({ resetPagination: true }));
 
   if (filterSort) {
     filterSort.addEventListener('change', async () => {
       state.sortBy = filterSort.value;
       await playbookDB.setSetting('sort_by', state.sortBy);
-      render();
+      render({ resetPagination: true });
     });
   }
 
@@ -338,4 +361,3 @@ export function createListView({ onOpenDetail, onOpenEditor, onDelete }) {
     resetFilters
   };
 }
-

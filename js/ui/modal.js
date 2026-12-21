@@ -1,15 +1,15 @@
 /**
- * Trading Playbook - Accessible Confirm Modal & Toast Notifications (with Undo)
+ * Trading Playbook - Accessible Confirm Modal (Focus Trap + Restore) & Toast Notifications
  */
 
 import { icons } from './icons.js';
 
 let activeModalCleanup = null;
 
-/**
- * Displays a styled in-app confirmation modal (replaces native confirm()).
- * Supports optional 2-step confirmation text input for destructive actions (e.g. Clear All).
- */
+function getFocusableElements(container) {
+  return [...container.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+}
+
 export function showConfirmModal({
   title = 'Xác nhận thao tác',
   message = '',
@@ -22,6 +22,7 @@ export function showConfirmModal({
 } = {}) {
   return new Promise((resolve) => {
     if (activeModalCleanup) activeModalCleanup(false);
+    const prevFocus = document.activeElement;
 
     const backdrop = document.createElement('div');
     backdrop.className = 'modal-backdrop';
@@ -83,6 +84,9 @@ export function showConfirmModal({
       document.removeEventListener('keydown', onKeyDown);
       backdrop.remove();
       if (activeModalCleanup === finish) activeModalCleanup = null;
+      if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) {
+        prevFocus.focus();
+      }
       resolve(result);
     };
     activeModalCleanup = finish;
@@ -91,6 +95,20 @@ export function showConfirmModal({
       if (e.key === 'Escape') {
         e.preventDefault();
         finish(false);
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = getFocusableElements(dialog);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
 
@@ -116,15 +134,11 @@ export function showConfirmModal({
   });
 }
 
-/**
- * Shows a toast notification with optional action button (e.g. Undo delete).
- */
 export function showToast(message, type = 'info', options = {}) {
   const container = document.getElementById('toast-container');
   if (!container) return;
 
   const { duration = 3000, actionLabel = '', onAction = null } = options;
-
   const toast = document.createElement('div');
   toast.className = `toast toast-${type}`;
 
@@ -154,12 +168,6 @@ export function showToast(message, type = 'info', options = {}) {
   }
 
   container.appendChild(toast);
-
-  // Limit max stacked toasts so mobile stays clean
-  while (container.children.length > 4) {
-    container.firstElementChild.remove();
-  }
-
+  while (container.children.length > 4) container.firstElementChild.remove();
   setTimeout(dismiss, duration);
 }
-

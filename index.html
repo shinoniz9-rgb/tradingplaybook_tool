@@ -29,14 +29,12 @@
 </head>
 <body>
 
-  <!-- Notice if opened directly via file:// (ES Modules require HTTP/HTTPS) -->
   <div id="file-protocol-warning" class="file-warning hidden" role="alert">
     <strong>Lưu ý:</strong> Bạn đang mở trực tiếp file HTML qua <code>file://</code>.
     Trình duyệt chặn các module bảo mật và tách riêng dữ liệu IndexedDB.
     Vui lòng nhấp đúp <code>start.bat</code> (hoặc chạy <code>npm start</code>) và truy cập <code>http://localhost:3000</code>.
   </div>
 
-  <!-- APP CONTAINER -->
   <div id="app" class="app-layout">
 
     <!-- GLOBAL HEADER -->
@@ -51,16 +49,18 @@
         </button>
 
         <div class="header-actions">
+          <span id="readonly-badge" class="badge badge-readonly hidden">Chỉ xem</span>
+
           <button id="btn-cloud-sync" class="cloud-sync-pill" type="button" title="Đồng bộ Firebase Cloud — bấm để làm mới ngay">
             <span class="sync-dot" aria-hidden="true"></span>
             <span id="sync-status-icon" class="sync-icon" aria-hidden="true">
-              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+              <span data-icon="cloud" data-size="14"></span>
             </span>
             <span id="sync-status-label">Đang kết nối</span>
           </button>
 
-          <button id="btn-header-add" class="btn btn-primary" type="button">
-            <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+          <button id="btn-header-add" class="btn btn-primary write-action" type="button">
+            <span data-icon="plus" data-size="15"></span>
             <span class="btn-text-desktop">THÊM MẪU MỚI</span>
             <span class="btn-text-mobile">Thêm</span>
           </button>
@@ -69,30 +69,34 @@
             <button id="btn-more-menu" class="btn btn-secondary" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="dropdown-more">
               <span class="btn-text-desktop">DỮ LIỆU</span>
               <span class="btn-text-mobile">Menu</span>
-              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              <span data-icon="chevronDown" data-size="14"></span>
             </button>
             <div id="dropdown-more" class="dropdown-popover hidden" role="menu">
               <button id="btn-action-sync-now" class="dropdown-item text-cyan" type="button" role="menuitem">
-                <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                <span data-icon="sync" data-size="14"></span>
                 <span>Đồng bộ đám mây ngay</span>
               </button>
-              <button id="btn-action-settings" class="dropdown-item" type="button" role="menuitem">
-                <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+              <button id="btn-action-share-view" class="dropdown-item" type="button" role="menuitem">
+                <span data-icon="link" data-size="14"></span>
+                <span>Sao chép link Chỉ xem</span>
+              </button>
+              <button id="btn-action-settings" class="dropdown-item write-action" type="button" role="menuitem">
+                <span data-icon="settings" data-size="14"></span>
                 <span>Cài đặt Cloud &amp; Bộ nhớ</span>
               </button>
               <div class="dropdown-divider"></div>
               <button id="btn-action-export" class="dropdown-item" type="button" role="menuitem">
-                <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+                <span data-icon="download" data-size="14"></span>
                 <span>Xuất file sao lưu (JSON)</span>
               </button>
-              <label class="dropdown-item file-label" role="menuitem">
-                <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+              <label class="dropdown-item file-label write-action" role="menuitem">
+                <span data-icon="upload" data-size="14"></span>
                 <span>Nhập file sao lưu (JSON)</span>
                 <input type="file" id="input-import-file" accept=".json,application/json" class="visually-hidden">
               </label>
-              <div class="dropdown-divider"></div>
-              <button id="btn-action-clear-all" class="dropdown-item text-danger" type="button" role="menuitem">
-                <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+              <div class="dropdown-divider write-action"></div>
+              <button id="btn-action-clear-all" class="dropdown-item text-danger write-action" type="button" role="menuitem">
+                <span data-icon="trash" data-size="14"></span>
                 <span>Xóa tất cả dữ liệu</span>
               </button>
             </div>
@@ -101,19 +105,16 @@
       </div>
     </header>
 
-    <!-- MAIN CONTENT AREA -->
     <main class="main-content">
 
-      <!-- ========================================== -->
-      <!-- VIEW 1: DANH SÁCH MÔ HÌNH (LIBRARY VIEW) -->
-      <!-- ========================================== -->
+      <!-- VIEW 1: LIBRARY LIST -->
       <section id="view-list" class="view-section active">
         <div class="toolbar-card">
           <div class="search-box">
-            <svg class="icon search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <span data-icon="search" data-size="15" data-icon-class="search-icon"></span>
             <input type="search" id="filter-search" class="input-search" placeholder="Tìm theo tên mô hình, cặp tiền, tag hoặc ghi chú...">
             <button id="btn-clear-search" class="btn-clear-search hidden" type="button" title="Xóa tìm kiếm" aria-label="Xóa tìm kiếm">
-              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+              <span data-icon="x" data-size="14"></span>
             </button>
           </div>
 
@@ -159,66 +160,65 @@
 
             <div class="filter-right-group">
               <button id="btn-reset-filters" class="btn-reset-filters hidden" type="button">
-                <svg class="icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                <span data-icon="rotateCcw" data-size="13"></span>
                 <span>Đặt lại lọc</span>
               </button>
               <div class="filter-counter" id="list-count-badge">0 / 0 mô hình</div>
             </div>
           </div>
 
-          <!-- Mini Stats Bar -->
           <div id="mini-stats-bar" class="mini-stats-bar hidden"></div>
         </div>
 
-        <!-- PLAYBOOK GRID LIST -->
         <div id="playbooks-container" class="playbooks-grid"></div>
 
-        <!-- EMPTY STATE -->
+        <div id="list-load-more-wrap" class="load-more-wrap hidden">
+          <button id="btn-load-more" class="btn btn-secondary" type="button">Hiện thêm</button>
+        </div>
+
         <div id="empty-state" class="empty-card hidden">
           <div class="empty-title" id="empty-title">Chưa có mô hình nào</div>
           <div class="empty-desc" id="empty-desc">Hãy thêm mô hình đầu tiên của bạn để bắt đầu lưu trữ và ôn tập đa khung thời gian.</div>
           <div class="empty-actions">
-            <button id="btn-empty-add" class="btn btn-primary" type="button">
-              <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+            <button id="btn-empty-add" class="btn btn-primary write-action" type="button">
+              <span data-icon="plus" data-size="15"></span>
               <span>THÊM MẪU MỚI</span>
             </button>
           </div>
         </div>
       </section>
 
-      <!-- ========================================== -->
-      <!-- VIEW 2: XEM CHI TIẾT MÔ HÌNH (DETAIL VIEW) -->
-      <!-- ========================================== -->
+      <!-- VIEW 2: DETAIL VIEW -->
       <section id="view-detail" class="view-section">
         <div class="detail-header-card">
           <div class="detail-top-nav-bar">
             <button id="btn-detail-back" class="btn btn-secondary btn-back" type="button">
-              <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
+              <span data-icon="arrowLeft" data-size="15"></span>
               <span>Danh sách</span>
             </button>
 
             <div class="detail-pager" aria-label="Chuyển mẫu trước hoặc sau">
               <button id="btn-detail-prev" class="icon-btn" type="button" title="Mẫu trước (Phím ←)" aria-label="Mẫu trước">
-                <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                <span data-icon="chevronLeft" data-size="16"></span>
               </button>
               <span id="detail-nav-position" class="pager-label">—</span>
               <button id="btn-detail-next" class="icon-btn" type="button" title="Mẫu sau (Phím →)" aria-label="Mẫu sau">
-                <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+                <span data-icon="chevronRight" data-size="16"></span>
               </button>
             </div>
 
-            <div class="detail-nav-right">
+            <div class="detail-nav-right write-action">
               <button id="btn-detail-duplicate" class="btn btn-secondary" type="button" title="Nhân bản thành mẫu mới">
-                <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                <span data-icon="copy" data-size="14"></span>
                 <span class="btn-text-desktop">Nhân bản</span>
               </button>
               <button id="btn-detail-edit" class="btn btn-secondary" type="button">
-                <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                <span data-icon="edit" data-size="14"></span>
                 <span class="btn-text-desktop">Chỉnh sửa</span>
                 <span class="btn-text-mobile">Sửa</span>
               </button>
               <button id="btn-detail-delete" class="btn btn-danger" type="button">
-                <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                <span data-icon="trash" data-size="14"></span>
                 <span class="btn-text-desktop">Xóa mẫu</span>
                 <span class="btn-text-mobile">Xóa</span>
               </button>
@@ -238,17 +238,16 @@
           </div>
         </div>
 
-        <!-- MOBILE TIMEFRAME NAVIGATION TABS -->
         <div class="mobile-tabs-container">
           <div class="mobile-view-mode-bar">
             <span class="mode-bar-label">Chế độ xem</span>
             <div class="mode-toggle-pills" role="group" aria-label="Chế độ xem khung giờ">
               <button type="button" class="btn-mode-pill active" id="btn-mode-swipe">
-                <svg class="icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="12" x="4" y="6" rx="2"/><path d="M2 10v4"/><path d="M22 10v4"/></svg>
+                <span data-icon="slides" data-size="13"></span>
                 <span>Từng khung</span>
               </button>
               <button type="button" class="btn-mode-pill" id="btn-mode-stack">
-                <svg class="icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="7" x="3" y="3" rx="1"/><rect width="18" height="7" x="3" y="14" rx="1"/></svg>
+                <span data-icon="rows" data-size="13"></span>
                 <span>Cuộn cả 4</span>
               </button>
             </div>
@@ -257,7 +256,7 @@
           <div class="mobile-tabs-grid" id="mobile-tabs-bar" role="tablist">
             <button class="m-tab-btn active" data-frame-index="1" type="button" role="tab" aria-selected="true">
               <span class="m-tab-label">1. Xu Hướng</span>
-              <span class="m-tab-tf">1D</span>
+              <span class="m-tab-tf">1D - H4</span>
             </button>
             <button class="m-tab-btn" data-frame-index="2" type="button" role="tab" aria-selected="false">
               <span class="m-tab-label">2. Mô Hình</span>
@@ -275,21 +274,17 @@
           <div class="mobile-swipe-hint" id="mobile-swipe-hint">Vuốt ngang hoặc bấm tab đổi khung • Chạm ảnh để phóng to</div>
         </div>
 
-        <!-- 4 TIMEFRAME CARDS CONTAINER -->
         <div id="detail-frames-grid" class="frames-grid-layout">
           <article class="tf-card" id="detail-card-1" data-frame="1">
             <div class="tf-card-header">
               <span class="tf-role-label">1. XU HƯỚNG</span>
-              <span class="tf-badge" id="detail-tf-1">1D</span>
+              <span class="tf-badge" id="detail-tf-1">1D - H4</span>
             </div>
             <div class="tf-image-container" id="detail-img-box-1" title="Bấm để phóng to biểu đồ">
-              <img id="detail-img-1" alt="Biểu đồ Khung 1 - Xu Hướng" class="tf-chart-img hidden">
+              <img id="detail-img-1" alt="Biểu đồ Khung 1 - Xu Hướng" class="tf-chart-img hidden" decoding="async">
               <div class="tf-img-empty-placeholder hidden">Không có ảnh</div>
               <div class="tf-img-loading-pill hidden">Đang tải ảnh nét cao...</div>
-              <div class="zoom-indicator">
-                <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></svg>
-                <span>Soi nến</span>
-              </div>
+              <div class="zoom-indicator"><span data-icon="zoomIn" data-size="12"></span><span>Soi nến</span></div>
             </div>
             <div class="tf-note-box">
               <div class="tf-note-title">Điều kiện &amp; Ghi chú</div>
@@ -303,13 +298,10 @@
               <span class="tf-badge" id="detail-tf-2">H4</span>
             </div>
             <div class="tf-image-container" id="detail-img-box-2" title="Bấm để phóng to biểu đồ">
-              <img id="detail-img-2" alt="Biểu đồ Khung 2 - Mô Hình" class="tf-chart-img hidden">
+              <img id="detail-img-2" alt="Biểu đồ Khung 2 - Mô Hình" class="tf-chart-img hidden" decoding="async">
               <div class="tf-img-empty-placeholder hidden">Không có ảnh</div>
               <div class="tf-img-loading-pill hidden">Đang tải ảnh nét cao...</div>
-              <div class="zoom-indicator">
-                <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></svg>
-                <span>Soi nến</span>
-              </div>
+              <div class="zoom-indicator"><span data-icon="zoomIn" data-size="12"></span><span>Soi nến</span></div>
             </div>
             <div class="tf-note-box">
               <div class="tf-note-title">Điều kiện &amp; Ghi chú</div>
@@ -323,13 +315,10 @@
               <span class="tf-badge" id="detail-tf-3">H1</span>
             </div>
             <div class="tf-image-container" id="detail-img-box-3" title="Bấm để phóng to biểu đồ">
-              <img id="detail-img-3" alt="Biểu đồ Khung 3 - Liền Kề" class="tf-chart-img hidden">
+              <img id="detail-img-3" alt="Biểu đồ Khung 3 - Liền Kề" class="tf-chart-img hidden" decoding="async">
               <div class="tf-img-empty-placeholder hidden">Không có ảnh</div>
               <div class="tf-img-loading-pill hidden">Đang tải ảnh nét cao...</div>
-              <div class="zoom-indicator">
-                <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></svg>
-                <span>Soi nến</span>
-              </div>
+              <div class="zoom-indicator"><span data-icon="zoomIn" data-size="12"></span><span>Soi nến</span></div>
             </div>
             <div class="tf-note-box">
               <div class="tf-note-title">Điều kiện &amp; Ghi chú</div>
@@ -343,13 +332,10 @@
               <span class="tf-badge" id="detail-tf-4">M15</span>
             </div>
             <div class="tf-image-container" id="detail-img-box-4" title="Bấm để phóng to biểu đồ">
-              <img id="detail-img-4" alt="Biểu đồ Khung 4 - Cấu Trúc" class="tf-chart-img hidden">
+              <img id="detail-img-4" alt="Biểu đồ Khung 4 - Cấu Trúc" class="tf-chart-img hidden" decoding="async">
               <div class="tf-img-empty-placeholder hidden">Không có ảnh</div>
               <div class="tf-img-loading-pill hidden">Đang tải ảnh nét cao...</div>
-              <div class="zoom-indicator">
-                <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></svg>
-                <span>Soi nến</span>
-              </div>
+              <div class="zoom-indicator"><span data-icon="zoomIn" data-size="12"></span><span>Soi nến</span></div>
             </div>
             <div class="tf-note-box">
               <div class="tf-note-title">Điều kiện &amp; Ghi chú</div>
@@ -359,9 +345,7 @@
         </div>
       </section>
 
-      <!-- ========================================== -->
-      <!-- VIEW 3: THÊM MỚI / CHỈNH SỬA (EDITOR VIEW) -->
-      <!-- ========================================== -->
+      <!-- VIEW 3: EDITOR VIEW -->
       <section id="view-editor" class="view-section">
         <form id="editor-form" autocomplete="off">
           <input type="hidden" id="edit-id" value="">
@@ -369,7 +353,7 @@
           <div class="editor-header-card">
             <div class="editor-top-bar">
               <button type="button" id="btn-editor-cancel" class="btn btn-secondary">
-                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
+                <span data-icon="arrowLeft" data-size="15"></span>
                 <span>Hủy</span>
               </button>
               <h2 id="editor-heading" class="editor-heading-text">Thêm Mới Mô Hình</h2>
@@ -428,7 +412,6 @@
             </div>
           </div>
 
-          <!-- Mobile quick jump tabs for Editor -->
           <div class="editor-mobile-tabs mobile-tabs-grid" id="editor-mobile-tabs">
             <button type="button" class="m-tab-btn active" data-frame-index="1">1. Xu Hướng</button>
             <button type="button" class="m-tab-btn" data-frame-index="2">2. Mô Hình</button>
@@ -436,28 +419,19 @@
             <button type="button" class="m-tab-btn" data-frame-index="4">4. Cấu Trúc</button>
           </div>
 
-          <!-- 4 FRAMES EDITORS (2x2 GRID) -->
           <div class="editor-frames-grid">
-
+            <!-- FRAME 1: XU HƯỚNG (PAIRED TIMEFRAME e.g. 1D - H4) -->
             <div class="editor-tf-card" id="edit-box-1" data-frame="1">
               <div class="editor-tf-header">
                 <div class="editor-tf-title-group">
                   <span class="tf-role-title">1. Xu Hướng</span>
                   <span id="img-size-1" class="img-size-pill hidden"></span>
                 </div>
-                <select id="edit-tf-1" class="tf-select" aria-label="Khung giờ 1">
-                  <option value="1M">1M</option>
-                  <option value="1W">1W</option>
-                  <option value="1D" selected>1D</option>
-                  <option value="H4">H4</option>
-                  <option value="H2">H2</option>
-                  <option value="H1">H1</option>
-                  <option value="M30">M30</option>
-                  <option value="M15">M15</option>
-                  <option value="M10">M10</option>
-                  <option value="M5">M5</option>
-                  <option value="M1">M1</option>
-                </select>
+                <div class="tf-pair-selects" role="group" aria-label="Cặp khung thời gian Xu Hướng">
+                  <select id="edit-tf-1a" class="tf-select" aria-label="Khung lớn Xu Hướng"></select>
+                  <span class="tf-pair-sep">-</span>
+                  <select id="edit-tf-1b" class="tf-select" aria-label="Khung phụ Xu Hướng"></select>
+                </div>
               </div>
               <div class="upload-dropzone" id="dropzone-1" tabindex="0">
                 <input type="file" id="file-input-1" accept="image/*" class="visually-hidden">
@@ -478,29 +452,18 @@
               </div>
               <div class="editor-note-box">
                 <label for="edit-note-1" class="editor-note-label">Điều kiện &amp; Ghi chú 1</label>
-                <textarea id="edit-note-1" class="note-textarea" rows="3" placeholder="Nhập điều kiện nhận biết khung Xu Hướng..."></textarea>
+                <textarea id="edit-note-1" class="note-textarea" rows="3" placeholder="Nhập điều kiện nhận biết cặp khung Xu Hướng..."></textarea>
               </div>
             </div>
 
+            <!-- FRAME 2 -->
             <div class="editor-tf-card" id="edit-box-2" data-frame="2">
               <div class="editor-tf-header">
                 <div class="editor-tf-title-group">
                   <span class="tf-role-title">2. Mô Hình</span>
                   <span id="img-size-2" class="img-size-pill hidden"></span>
                 </div>
-                <select id="edit-tf-2" class="tf-select" aria-label="Khung giờ 2">
-                  <option value="1M">1M</option>
-                  <option value="1W">1W</option>
-                  <option value="1D">1D</option>
-                  <option value="H4" selected>H4</option>
-                  <option value="H2">H2</option>
-                  <option value="H1">H1</option>
-                  <option value="M30">M30</option>
-                  <option value="M15">M15</option>
-                  <option value="M10">M10</option>
-                  <option value="M5">M5</option>
-                  <option value="M1">M1</option>
-                </select>
+                <select id="edit-tf-2" class="tf-select" aria-label="Khung giờ 2"></select>
               </div>
               <div class="upload-dropzone" id="dropzone-2" tabindex="0">
                 <input type="file" id="file-input-2" accept="image/*" class="visually-hidden">
@@ -525,25 +488,14 @@
               </div>
             </div>
 
+            <!-- FRAME 3 -->
             <div class="editor-tf-card" id="edit-box-3" data-frame="3">
               <div class="editor-tf-header">
                 <div class="editor-tf-title-group">
                   <span class="tf-role-title">3. Liền Kề</span>
                   <span id="img-size-3" class="img-size-pill hidden"></span>
                 </div>
-                <select id="edit-tf-3" class="tf-select" aria-label="Khung giờ 3">
-                  <option value="1M">1M</option>
-                  <option value="1W">1W</option>
-                  <option value="1D">1D</option>
-                  <option value="H4">H4</option>
-                  <option value="H2">H2</option>
-                  <option value="H1" selected>H1</option>
-                  <option value="M30">M30</option>
-                  <option value="M15">M15</option>
-                  <option value="M10">M10</option>
-                  <option value="M5">M5</option>
-                  <option value="M1">M1</option>
-                </select>
+                <select id="edit-tf-3" class="tf-select" aria-label="Khung giờ 3"></select>
               </div>
               <div class="upload-dropzone" id="dropzone-3" tabindex="0">
                 <input type="file" id="file-input-3" accept="image/*" class="visually-hidden">
@@ -568,25 +520,14 @@
               </div>
             </div>
 
+            <!-- FRAME 4 -->
             <div class="editor-tf-card" id="edit-box-4" data-frame="4">
               <div class="editor-tf-header">
                 <div class="editor-tf-title-group">
                   <span class="tf-role-title">4. Cấu Trúc</span>
                   <span id="img-size-4" class="img-size-pill hidden"></span>
                 </div>
-                <select id="edit-tf-4" class="tf-select" aria-label="Khung giờ 4">
-                  <option value="1M">1M</option>
-                  <option value="1W">1W</option>
-                  <option value="1D">1D</option>
-                  <option value="H4">H4</option>
-                  <option value="H2">H2</option>
-                  <option value="H1">H1</option>
-                  <option value="M30">M30</option>
-                  <option value="M15" selected>M15</option>
-                  <option value="M10">M10</option>
-                  <option value="M5">M5</option>
-                  <option value="M1">M1</option>
-                </select>
+                <select id="edit-tf-4" class="tf-select" aria-label="Khung giờ 4"></select>
               </div>
               <div class="upload-dropzone" id="dropzone-4" tabindex="0">
                 <input type="file" id="file-input-4" accept="image/*" class="visually-hidden">
@@ -610,7 +551,6 @@
                 <textarea id="edit-note-4" class="note-textarea" rows="3" placeholder="Nhập vi cấu trúc, nến kích hoạt vào lệnh (Trigger)..."></textarea>
               </div>
             </div>
-
           </div>
 
           <div class="editor-bottom-bar">
@@ -624,9 +564,7 @@
 
     </main>
 
-    <!-- ========================================== -->
-    <!-- MODAL: LIGHTBOX FULLSCREEN ZOOM -->
-    <!-- ========================================== -->
+    <!-- LIGHTBOX FULLSCREEN ZOOM -->
     <div id="lightbox-modal" class="lightbox-overlay hidden" role="dialog" aria-modal="true" aria-label="Phóng to biểu đồ">
       <div class="lightbox-top-bar">
         <div class="lightbox-info">
@@ -636,10 +574,10 @@
         </div>
         <div class="lightbox-controls">
           <button id="btn-lightbox-prev" class="lightbox-btn" type="button" title="Khung trước (←)" aria-label="Khung trước">
-            <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+            <span data-icon="chevronLeft" data-size="15"></span>
           </button>
           <button id="btn-lightbox-next" class="lightbox-btn" type="button" title="Khung sau (→)" aria-label="Khung sau">
-            <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+            <span data-icon="chevronRight" data-size="15"></span>
           </button>
           <button id="btn-zoom-out" class="lightbox-btn" type="button" title="Thu nhỏ (-)" aria-label="Thu nhỏ">−</button>
           <button id="btn-zoom-reset" class="lightbox-btn lightbox-zoom-readout" type="button" title="Đặt lại 100% (0)">100%</button>
@@ -655,18 +593,15 @@
       <div id="lightbox-note-bar" class="lightbox-note-bar hidden"></div>
     </div>
 
-    <!-- TOAST NOTIFICATIONS -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   </div>
 
-  <!-- Detect file:// early -->
   <script>
     if (window.location.protocol === 'file:') {
       document.getElementById('file-protocol-warning').classList.remove('hidden');
     }
   </script>
-  <!-- ES Module Entry Point -->
   <script type="module" src="js/main.js"></script>
 </body>
 </html>

@@ -1,6 +1,7 @@
 /**
- * Trading Playbook v2 - Application Orchestrator (ES Module)
- * Offline-First boot: renders local IndexedDB metadata instantly, syncs Cloud in background.
+ * Trading Playbook v2.1 - Application Orchestrator (ES Module)
+ * Offline-First boot, global error boundary, BroadcastChannel tab sync,
+ * read-only share mode (?view=1), backup reminder, and history-synced Lightbox.
  */
 
 import { playbookDB } from './db.js';
@@ -8,7 +9,7 @@ import { generateThumbnail } from './image.js';
 import { parseHashRoute, setHash, state } from './state.js';
 import { cloudSync } from './sync.js';
 import { FRAME_KEYS } from './ui/dom.js';
-import { icons } from './ui/icons.js';
+import { hydrateIcons, icons } from './ui/icons.js';
 import { showConfirmModal, showToast } from './ui/modal.js';
 import { openSettingsModal } from './ui/settingsModal.js';
 import { createDetailView } from './views/detailView.js';
@@ -16,10 +17,14 @@ import { createEditorView } from './views/editorView.js';
 import { createLightbox } from './views/lightbox.js';
 import { createListView } from './views/listView.js';
 
+// Hydrate declarative [data-icon] slots before querying buttons/labels
+hydrateIcons(document);
+
 const viewList = document.getElementById('view-list');
 const viewDetail = document.getElementById('view-detail');
 const viewEditor = document.getElementById('view-editor');
 
+const readonlyBadge = document.getElementById('readonly-badge');
 const btnBrandHome = document.getElementById('btn-brand-home');
 const btnHeaderAdd = document.getElementById('btn-header-add');
 const btnEmptyAdd = document.getElementById('btn-empty-add');
@@ -29,16 +34,36 @@ const syncStatusIcon = document.getElementById('sync-status-icon');
 const btnMoreMenu = document.getElementById('btn-more-menu');
 const dropdownMore = document.getElementById('dropdown-more');
 const btnActionSyncNow = document.getElementById('btn-action-sync-now');
+const btnActionShareView = document.getElementById('btn-action-share-view');
 const btnActionSettings = document.getElementById('btn-action-settings');
 const btnActionExport = document.getElementById('btn-action-export');
 const inputImportFile = document.getElementById('input-import-file');
 const btnActionClearAll = document.getElementById('btn-action-clear-all');
 
+const BACKUP_REMINDER_DAYS = 30;
 let backfillingThumbs = false;
 let suppressHashGuard = false;
 let lightboxPushedHistory = false;
 let ignoringNextPopstate = false;
 let lastHash = window.location.hash || '#/';
+
+// Cross-tab realtime sync
+const tabChannel = typeof BroadcastChannel === 'function'
+  ? new BroadcastChannel('trading-playbook-sync')
+  : null;
+
+function broadcastTabChange(type, id = null) {
+  try {
+    tabChannel?.postMessage({ type, id, ts: Date.now() });
+  } catch (err) {
+    console.debug('BroadcastChannel post skipped:', err?.message || err);
+  }
+}
+
+if (state.readOnly) {
+  document.body.classList.add('read-only-mode');
+  readonlyBadge?.classList.remove('hidden');
+}
 
 // Views
 const lightbox = createLightbox({
@@ -72,12 +97,14 @@ const detailView = createDetailView({
   onDuplicate: (pb) => navigate('editor', { duplicateFrom: pb }),
   onDelete: (id, title) => handleDeletePlaybook(id, title),
   onOpenLightbox: (items, index) => lightbox.open(items, index),
+  onUpgradeLightbox: (items) => lightbox.updateItems(items),
   onNavigateId: (id) => navigate('detail', { id, replace: true })
 });
 
 const editorView = createEditorView({
   onSaved: (id) => {
-    listView.refreshFromDB();
+    listView.refreshFromDB({ force: true });
+    broadcastTabChange('mutate', id);
     navigate('detail', { id, replace: true });
   },
   onCancel: () => {
@@ -85,6 +112,33 @@ const editorView = createEditorView({
     else navigate('list', { replace: true });
   }
 });
+
+// -----------------------------------------------------------------------------
+// GLOBAL ERROR BOUNDARY
+// -----------------------------------------------------------------------------
+function installGlobalErrorHandlers() {
+  let lastToastAt = 0;
+  const notifyOnce = (msg) => {
+    const now = Date.now();
+    if (now - lastToastAt < 4000) return;
+    lastToastAt = now;
+    showToast(msg, 'error', { duration: 4500 });
+  };
+
+  window.addEventListener('error', (e) => {
+    console.error('Unhandled error:', e.error || e.message);
+    if (e.error?.name === 'QuotaExceededError') {
+      notifyOnce('Bộ nhớ trình duyệt đã đầy — hãy xuất sao lưu JSON và nén ảnh cũ.');
+    }
+  });
+
+  window.addEventListener('unhandledrejection', (e) => {
+    console.error('Unhandled promise rejection:', e.reason);
+    if (e.reason?.name === 'QuotaExceededError') {
+      notifyOnce('Bộ nhớ trình duyệt đã đầy — hãy xuất sao lưu JSON và nén ảnh cũ.');
+    }
+  });
+}
 
 // -----------------------------------------------------------------------------
 // VIEW SWITCHING & HASH ROUTING
@@ -103,19 +157,24 @@ function setActiveViewSection(viewName) {
 }
 
 async function navigate(viewName, { id = null, duplicateFrom = null, replace = false, fromHash = false } = {}) {
-  // Always close fullscreen lightbox & unlock scroll when navigating views (prevents frozen modal on iOS back-swipe)
+  // Always close Lightbox & unlock scroll on route transition (prevents frozen overlay on iOS back-swipe)
   if (lightbox.isOpen()) {
     lightboxPushedHistory = false;
     lightbox.close({ fromPopstate: true, silent: true });
   }
   document.body.style.overflow = '';
 
-  // Close stray confirm/settings modals if navigating via browser Back/Forward
   if (fromHash) {
     document.querySelectorAll('.modal-backdrop').forEach((el) => el.remove());
   }
 
-  // Guard unsaved editor edits
+  // Block editor access in Read-Only mode
+  if (viewName === 'editor' && state.readOnly) {
+    showToast('Đang ở chế độ Chỉ xem — không thể chỉnh sửa', 'info');
+    await navigate(id ? 'detail' : 'list', { id, replace: true });
+    return;
+  }
+
   if (state.view === 'editor' && state.editorDirty && (viewName !== 'editor' || id !== state.editingId)) {
     const ok = await editorView.confirmDiscardIfDirty();
     if (!ok) {
@@ -129,35 +188,27 @@ async function navigate(viewName, { id = null, duplicateFrom = null, replace = f
     editorView.clearDirty();
   }
 
-  // Remember library scroll position before leaving list
   if (state.view === 'list' && viewName !== 'list') {
     state.listScrollY = window.scrollY || 0;
   }
-
-  if (viewName !== 'detail') {
-    detailView.teardown();
-  }
+  if (viewName !== 'detail') detailView.teardown();
 
   if (viewName === 'list') {
     setActiveViewSection('list');
     const targetScrollY = state.listScrollY || 0;
-    // Restore scroll synchronously AND reinforce next frame (with scrollRestoration='manual')
     window.scrollTo({ top: targetScrollY, behavior: 'auto' });
     void viewList.offsetHeight;
     if (!fromHash) setHash('list', null, replace);
     lastHash = window.location.hash || '#/';
     await listView.refreshFromDB();
     void viewList.offsetHeight;
-    if (window.scrollY !== targetScrollY) {
-      window.scrollTo({ top: targetScrollY, behavior: 'auto' });
-    }
+    if (window.scrollY !== targetScrollY) window.scrollTo({ top: targetScrollY, behavior: 'auto' });
     requestAnimationFrame(() => {
       if (state.view === 'list' && Math.abs(window.scrollY - targetScrollY) > 2) {
         window.scrollTo({ top: targetScrollY, behavior: 'auto' });
       }
     });
   } else if (viewName === 'detail') {
-    // Switch section VISIBLE FIRST so layout & scrollIntoView/scrollTo work accurately!
     setActiveViewSection('detail');
     window.scrollTo({ top: 0, behavior: 'auto' });
     const found = await detailView.renderById(id, { resetFrame: true });
@@ -183,7 +234,7 @@ async function navigate(viewName, { id = null, duplicateFrom = null, replace = f
 }
 
 // -----------------------------------------------------------------------------
-// CLOUD STATUS & BACKGROUND THUMBNAIL BACKFILL
+// CLOUD STATUS & THUMBNAIL BACKFILL
 // -----------------------------------------------------------------------------
 function renderSyncStatus({ status, label }) {
   btnCloudSync.classList.remove('synced', 'syncing', 'error', 'offline', 'pending');
@@ -221,7 +272,6 @@ async function backfillMissingThumbs() {
     for (const meta of metas) {
       const missingKeys = FRAME_KEYS.filter((k) => meta.frames?.[k]?.hasImage && !meta.frames?.[k]?.thumb);
       if (missingKeys.length === 0) continue;
-
       const imgs = await playbookDB.getImagesById(meta.id);
       if (!imgs?.frames) continue;
 
@@ -231,25 +281,62 @@ async function backfillMissingThumbs() {
         if (!raw) continue;
         try {
           thumbs[k] = await generateThumbnail(raw);
-        } catch {}
+        } catch (err) {
+          console.debug(`backfill thumb failed (${meta.id}.${k}):`, err?.message || err);
+        }
       }
       if (Object.keys(thumbs).length > 0) {
         await playbookDB.updateThumbsOnly(meta.id, thumbs);
         updatedAny = true;
       }
     }
-    if (updatedAny && state.view === 'list') {
-      await listView.refreshFromDB();
-    }
+    if (updatedAny && state.view === 'list') await listView.refreshFromDB();
   } finally {
     backfillingThumbs = false;
   }
 }
 
+async function checkBackupReminder() {
+  if (state.readOnly) return;
+  if (state.playbooksMeta.length < 5) return;
+  const lastBackup = Number(await playbookDB.getSetting('last_backup_at', 0)) || 0;
+  const lastPrompt = Number(await playbookDB.getSetting('last_backup_reminder_at', 0)) || 0;
+  const now = Date.now();
+  const monthMs = BACKUP_REMINDER_DAYS * 24 * 60 * 60 * 1000;
+
+  if (now - lastBackup > monthMs && now - lastPrompt > 7 * 24 * 60 * 60 * 1000) {
+    await playbookDB.setSetting('last_backup_reminder_at', now);
+    showToast('Đã hơn 30 ngày bạn chưa sao lưu JSON dự phòng', 'info', {
+      duration: 8000,
+      actionLabel: 'Xuất ngay',
+      onAction: () => handleExportBackup()
+    });
+  }
+}
+
 // -----------------------------------------------------------------------------
-// ACTIONS: DELETE (WITH UNDO), EXPORT, IMPORT, CLEAR ALL, SYNC
+// ACTIONS
 // -----------------------------------------------------------------------------
+async function handleShareReadOnlyLink() {
+  const u = new URL(window.location.href);
+  u.hash = state.view === 'detail' && state.currentDetailId ? `#/detail/${encodeURIComponent(state.currentDetailId)}` : '';
+  u.searchParams.set('view', '1');
+  const shareUrl = u.toString();
+  try {
+    await navigator.clipboard.writeText(shareUrl);
+    showToast('Đã sao chép link Chỉ xem!', 'success', { duration: 3800 });
+  } catch {
+    showConfirmModal({
+      title: 'Link Chỉ xem',
+      message: shareUrl,
+      confirmText: 'Đóng',
+      cancelText: 'Hủy'
+    });
+  }
+}
+
 async function handleDeletePlaybook(id, title) {
+  if (state.readOnly) return;
   const ok = await showConfirmModal({
     title: 'Xóa mô hình?',
     message: `Bạn có chắc muốn xóa mô hình "${title || 'này'}" không? Bạn có thể nhấn Hoàn tác ngay sau khi xóa.`,
@@ -259,10 +346,10 @@ async function handleDeletePlaybook(id, title) {
   });
   if (!ok) return;
 
-  // Snapshot full record for Undo
   const snapshot = await playbookDB.getFullById(id);
   await playbookDB.deletePlaybook(id, { fromRemote: false, queueSync: true });
   cloudSync.notifyLocalMutation();
+  broadcastTabChange('mutate', id);
 
   if (state.currentDetailId === id) {
     state.currentDetailId = null;
@@ -278,6 +365,7 @@ async function handleDeletePlaybook(id, title) {
     onAction: snapshot ? async () => {
       await playbookDB.saveFull(snapshot, { preserveTimestamp: false, fromRemote: false, queueSync: true });
       cloudSync.notifyLocalMutation();
+      broadcastTabChange('mutate', snapshot.id);
       await listView.refreshFromDB();
       showToast('Đã khôi phục mô hình!', 'success');
     } : null
@@ -287,56 +375,63 @@ async function handleDeletePlaybook(id, title) {
 async function handleExportBackup() {
   try {
     const data = await playbookDB.exportAll();
-    // Compact JSON (no pretty-print whitespace) keeps backups significantly smaller & faster
     const jsonStr = JSON.stringify(data);
     const blob = new Blob([jsonStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
 
     const a = document.createElement('a');
-    const dateStr = new Date().toISOString().slice(0, 10);
     a.href = url;
-    a.download = `trading_playbook_backup_${dateStr}.json`;
+    a.download = `trading_playbook_backup_${new Date().toISOString().slice(0, 10)}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
 
+    await playbookDB.setSetting('last_backup_at', Date.now());
     showToast(`Đã xuất file sao lưu (${data.total} mô hình)`, 'success');
   } catch (err) {
     console.error('Lỗi xuất dữ liệu:', err);
-    showToast('Lỗi khi xuất file sao lưu', 'error');
+    showToast(err?.message || 'Lỗi khi xuất file sao lưu (dữ liệu quá lớn)', 'error', { duration: 5000 });
   }
 }
 
 async function handleImportBackup(e) {
+  if (state.readOnly) return;
   const file = e.target.files?.[0];
   if (!file) return;
 
   try {
     const text = await file.text();
     const jsonData = JSON.parse(text);
-    const { count, skipped } = await playbookDB.importAll(jsonData, false);
+    const { count, skipped, keptNewer } = await playbookDB.importAll(jsonData, {
+      overwrite: false,
+      preferNewer: true
+    });
     inputImportFile.value = '';
 
-    await listView.refreshFromDB();
+    // Serialize thumbnail generation BEFORE cloud push so thumbs aren't compressed twice concurrently
+    await backfillMissingThumbs();
+    await listView.refreshFromDB({ force: true });
+    broadcastTabChange('import');
     await navigate('list', { replace: true });
 
-    const note = skipped > 0 ? ` (bỏ qua ${skipped} mục không hợp lệ)` : '';
-    showToast(`Đã nhập ${count} mô hình${note}`, 'success', { duration: 4000 });
+    const parts = [`Đã nhập ${count} mô hình`];
+    if (keptNewer > 0) parts.push(`giữ ${keptNewer} bản mới hơn trên máy`);
+    if (skipped > 0) parts.push(`bỏ qua ${skipped} mục lỗi`);
+    showToast(parts.join(' • '), 'success', { duration: 4800 });
 
-    // Generate missing thumbs in background, then push outbox items sequentially
-    backfillMissingThumbs();
     cloudSync.notifyLocalMutation().then((res) => {
-      if (!res.ok && !res.offline) showToast(res.message, 'error');
+      if (!res.ok && !res.offline && !res.readOnly) showToast(res.message, 'error');
     });
   } catch (err) {
     inputImportFile.value = '';
     console.error('Lỗi nạp file:', err);
-    showToast('File sao lưu không hợp lệ hoặc bị hỏng', 'error');
+    showToast(err?.name === 'QuotaExceededError' ? err.message : 'File sao lưu không hợp lệ hoặc bị hỏng', 'error', { duration: 5000 });
   }
 }
 
 async function handleClearAll() {
+  if (state.readOnly) return;
   const ok = await showConfirmModal({
     title: 'Xóa TẤT CẢ dữ liệu?',
     message: 'Thao tác này sẽ xóa toàn bộ mô hình trên máy và trên Firebase Cloud. Hãy đảm bảo bạn đã tải file sao lưu JSON trước khi tiếp tục.',
@@ -351,10 +446,11 @@ async function handleClearAll() {
 
   await playbookDB.clearAll({ fromRemote: false, queueSync: true });
   cloudSync.notifyLocalMutation();
+  broadcastTabChange('clear-all');
   state.currentDetailId = null;
   state.currentDetail = null;
   await navigate('list', { replace: true });
-  showToast('Đã xóa tất cả dữ liệu', 'info');
+  showToast(navigator.onLine ? 'Đã xóa tất cả dữ liệu' : 'Đã xóa trên máy (sẽ xóa Cloud khi có mạng)', 'info');
 }
 
 async function handleManualSync() {
@@ -362,13 +458,13 @@ async function handleManualSync() {
   const res = await cloudSync.syncAll({ forceFullCheck: true });
   showToast(res.message, res.ok ? 'success' : (res.offline ? 'info' : 'error'), { duration: 3500 });
   if (res.ok) {
-    await listView.refreshFromDB();
+    await listView.refreshFromDB({ force: true });
     if (state.view === 'detail') await detailView.refreshIfOpen();
   }
 }
 
 // -----------------------------------------------------------------------------
-// GLOBAL EVENTS & BOOT
+// EVENTS, SERVICE WORKER & BOOT
 // -----------------------------------------------------------------------------
 function bindHeaderAndShortcuts() {
   btnBrandHome.addEventListener('click', () => navigate('list'));
@@ -378,90 +474,67 @@ function bindHeaderAndShortcuts() {
 
   btnMoreMenu.addEventListener('click', (e) => {
     e.stopPropagation();
-    const isHidden = dropdownMore.classList.contains('hidden');
-    setDropdownOpen(isHidden);
+    setDropdownOpen(dropdownMore.classList.contains('hidden'));
   });
-
   document.addEventListener('click', (e) => {
-    if (!e.target.closest('.dropdown-menu-wrapper')) {
-      setDropdownOpen(false);
-    }
+    if (!e.target.closest('.dropdown-menu-wrapper')) setDropdownOpen(false);
   });
 
-  btnActionSyncNow.addEventListener('click', () => {
-    setDropdownOpen(false);
-    handleManualSync();
-  });
-
+  btnActionSyncNow.addEventListener('click', () => { setDropdownOpen(false); handleManualSync(); });
+  btnActionShareView?.addEventListener('click', () => { setDropdownOpen(false); handleShareReadOnlyLink(); });
   btnActionSettings.addEventListener('click', () => {
     setDropdownOpen(false);
+    if (state.readOnly) return;
     openSettingsModal({
+      onExportBackup: () => handleExportBackup(),
       onAfterOptimize: async () => {
-        await listView.refreshFromDB();
+        await listView.refreshFromDB({ force: true });
         if (state.view === 'detail') await detailView.refreshIfOpen();
+        broadcastTabChange('optimize');
       },
       onAfterConfigSave: async () => {
-        await listView.refreshFromDB();
+        await listView.refreshFromDB({ force: true });
         if (state.view === 'detail') await detailView.refreshIfOpen();
       }
     });
   });
+  btnActionExport.addEventListener('click', () => { setDropdownOpen(false); handleExportBackup(); });
+  inputImportFile.addEventListener('change', (e) => { setDropdownOpen(false); handleImportBackup(e); });
+  btnActionClearAll.addEventListener('click', () => { setDropdownOpen(false); handleClearAll(); });
 
-  btnActionExport.addEventListener('click', () => {
-    setDropdownOpen(false);
-    handleExportBackup();
-  });
-
-  inputImportFile.addEventListener('change', (e) => {
-    setDropdownOpen(false);
-    handleImportBackup(e);
-  });
-
-  btnActionClearAll.addEventListener('click', () => {
-    setDropdownOpen(false);
-    handleClearAll();
-  });
-
-  // Global keyboard shortcuts
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !dropdownMore.classList.contains('hidden')) {
       setDropdownOpen(false);
       return;
     }
-
-    if (lightbox.isOpen()) return;
-    if (document.querySelector('.modal-backdrop')) return;
+    if (lightbox.isOpen() || document.querySelector('.modal-backdrop')) return;
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
     if (state.view === 'detail') {
-      if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        detailView.navigateAdjacent(-1);
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        detailView.navigateAdjacent(1);
-      }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); detailView.navigateAdjacent(-1); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); detailView.navigateAdjacent(1); }
     }
   });
 
-  // Hash routing (Back/Forward & iOS edge swipe)
   window.addEventListener('popstate', () => {
-    if (ignoringNextPopstate) {
-      ignoringNextPopstate = false;
-      return;
-    }
+    if (ignoringNextPopstate) { ignoringNextPopstate = false; return; }
     if (suppressHashGuard) return;
-
-    // First Back swipe while Lightbox is open closes ONLY the fullscreen image cleanly
     if (lightbox.isOpen()) {
       lightboxPushedHistory = false;
       lightbox.close({ fromPopstate: true });
       return;
     }
-
     const route = parseHashRoute();
     navigate(route.view, { id: route.id, fromHash: true });
+  });
+
+  // Cross-tab updates
+  tabChannel?.addEventListener('message', async (ev) => {
+    await listView.refreshFromDB();
+    if (state.view === 'detail') {
+      await detailView.refreshIfOpen(ev.data?.id || null);
+    }
   });
 }
 
@@ -490,19 +563,25 @@ function registerServiceWorker() {
 }
 
 async function boot() {
-  if ('scrollRestoration' in history) {
-    history.scrollRestoration = 'manual';
-  }
+  installGlobalErrorHandlers();
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   bindHeaderAndShortcuts();
+
+  playbookDB.onVersionChange = (kind) => {
+    showToast(
+      kind === 'blocked'
+        ? 'Hãy đóng các tab Playbook cũ để hoàn tất nâng cấp dữ liệu.'
+        : 'Ứng dụng vừa nâng cấp cơ sở dữ liệu — bấm Tải lại.',
+      'info',
+      { duration: 15000, actionLabel: 'Tải lại', onAction: () => window.location.reload() }
+    );
+  };
 
   try {
     await playbookDB.open();
     await Promise.all([listView.init(), detailView.init(), editorView.init()]);
-
-    // 1. Offline-first instant render from IndexedDB metadata
     await listView.refreshFromDB();
 
-    // Respect initial hash route on load
     const initialRoute = parseHashRoute();
     if (initialRoute.view !== 'list') {
       await navigate(initialRoute.view, { id: initialRoute.id, replace: true, fromHash: true });
@@ -510,10 +589,12 @@ async function boot() {
       lastHash = window.location.hash || '#/';
     }
 
-    // 2. Backfill thumbnails for migrated v1 records without blocking UI
-    setTimeout(() => backfillMissingThumbs(), 120);
+    setTimeout(() => {
+      backfillMissingThumbs();
+      playbookDB.requestPersistentStorage();
+      checkBackupReminder();
+    }, 300);
 
-    // 3. Start Cloud Sync in background (never blocks initial render!)
     cloudSync.init({
       onStatusChange: renderSyncStatus,
       onDataChange: async (evt) => {
@@ -537,4 +618,3 @@ async function boot() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
-

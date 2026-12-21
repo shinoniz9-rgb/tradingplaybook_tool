@@ -2,6 +2,7 @@
  * Trading Playbook - DOM, Formatting & Security Utilities
  */
 
+export const SCHEMA_VERSION = 2;
 export const FRAME_KEYS = ['f1', 'f2', 'f3', 'f4'];
 
 export const FRAME_ROLES = {
@@ -13,10 +14,11 @@ export const FRAME_ROLES = {
 
 export const TIMEFRAMES = ['1M', '1W', '1D', 'H4', 'H2', 'H1', 'M30', 'M15', 'M10', 'M5', 'M1'];
 
+// Frame 1 (Xu Hướng) uses a paired timeframe string such as "1D - H4"
 export const PRESETS = {
-  swing: { label: 'Swing', tfs: ['1D', 'H4', 'H1', 'M15'] },
-  intraday: { label: 'Intraday', tfs: ['H4', 'H1', 'M15', 'M5'] },
-  scalp: { label: 'Scalp', tfs: ['H1', 'M30', 'M15', 'M5'] }
+  swing: { label: 'Swing', tfs: ['1D - H4', 'H4', 'H1', 'M15'] },
+  intraday: { label: 'Intraday', tfs: ['H4 - H1', 'H1', 'M15', 'M5'] },
+  scalp: { label: 'Scalp', tfs: ['H1 - M30', 'M30', 'M15', 'M5'] }
 };
 
 export const DEFAULT_PAIRS = ['XAU', 'BTC', 'EURUSD', 'GBPUSD', 'USDJPY', 'ETH', 'US30', 'NAS100'];
@@ -33,6 +35,21 @@ export const SUGGESTED_TAGS = [
   'Retest',
   'Pinbar'
 ];
+
+export function splitTimeframePair(tf) {
+  const parts = String(tf || '')
+    .split(/\s*[-–—\/]\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return [parts[0] || '1D', parts[1] || ''];
+}
+
+export function joinTimeframePair(first, second) {
+  const a = String(first || '').trim();
+  const b = String(second || '').trim();
+  if (a && b && a !== b) return `${a} - ${b}`;
+  return a || b || '1D';
+}
 
 export function escapeHtml(text) {
   if (text === null || text === undefined) return '';
@@ -157,6 +174,10 @@ export function parseTags(raw) {
   return [...new Set(raw.split(',').map((t) => t.trim()).filter(Boolean))].slice(0, 12);
 }
 
+export function isQuotaError(err) {
+  return Boolean(err && (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED' || err.code === 22));
+}
+
 export function normalizePlaybook(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const framesIn = raw.frames || {};
@@ -178,6 +199,7 @@ export function normalizePlaybook(raw) {
   }
   const now = Date.now();
   return {
+    schemaVersion: SCHEMA_VERSION,
     id: sanitizeId(raw.id) || generateId(),
     title: typeof raw.title === 'string' ? raw.title.trim() : '',
     pair: typeof raw.pair === 'string' && raw.pair.trim() ? raw.pair.trim().toUpperCase() : 'XAU',
@@ -190,4 +212,3 @@ export function normalizePlaybook(raw) {
     frames
   };
 }
-

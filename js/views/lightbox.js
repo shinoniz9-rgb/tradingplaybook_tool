@@ -9,7 +9,7 @@
  * - Prev / Next frame navigation across all 4 charts of the setup
  */
 
-import { isSafeImageSrc } from '../ui/dom.js';
+import { debounce, isSafeImageSrc } from '../ui/dom.js';
 
 export function createLightbox({ onOpen = null, onClose = null } = {}) {
   const modal = document.getElementById('lightbox-modal');
@@ -174,12 +174,30 @@ export function createLightbox({ onOpen = null, onClose = null } = {}) {
     zoomTo(scale * factor, e.clientX, e.clientY, true);
   }, { passive: false });
 
+  // Allow live upgrade from thumbnail to full-res image if user opened lightbox before download completed
+  function updateItems(nextItems) {
+    if (!isOpen() || !Array.isArray(nextItems)) return;
+    items = nextItems;
+    const cur = items[currentIndex];
+    if (cur?.src && isSafeImageSrc(cur.src) && img.src !== cur.src) {
+      img.src = cur.src;
+      applyTransform(true);
+    }
+    btnPrev.disabled = findValidIndex(currentIndex, -1) === -1;
+    btnNext.disabled = findValidIndex(currentIndex, 1) === -1;
+  }
+
   // Pointer Events (Pan + Pinch Zoom + Double Tap)
   stage.addEventListener('pointerdown', (e) => {
     if (e.target.closest('button')) return;
     // Allow native iOS Safari left-edge back swipe when image is at 100%
     if (scale <= 1.01 && e.pointerType === 'touch' && e.clientX <= 24) return;
-    try { stage.setPointerCapture(e.pointerId); } catch {}
+    try {
+      stage.setPointerCapture(e.pointerId);
+    } catch (err) {
+      // Some synthetic or canceled pointers cannot be captured
+      console.debug('setPointerCapture skipped:', err?.message || err);
+    }
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (activePointers.size === 1) {
@@ -228,6 +246,13 @@ export function createLightbox({ onOpen = null, onClose = null } = {}) {
   const handlePointerEnd = (e) => {
     const wasCancel = e.type === 'pointercancel';
     const wasSingle = activePointers.size === 1;
+    try {
+      if (stage.hasPointerCapture && stage.hasPointerCapture(e.pointerId)) {
+        stage.releasePointerCapture(e.pointerId);
+      }
+    } catch (err) {
+      console.debug('releasePointerCapture skipped:', err?.message || err);
+    }
     activePointers.delete(e.pointerId);
     if (activePointers.size < 2) lastPinchDist = 0;
     // Re-anchor panStart to remaining finger so lifting 1 of 2 pinch fingers never jumps the image
@@ -284,6 +309,13 @@ export function createLightbox({ onOpen = null, onClose = null } = {}) {
     }
   });
 
-  return { open, close, isOpen };
+  // Re-clamp pan bounds on orientation change / window resize
+  const onDebouncedResize = debounce(() => {
+    if (isOpen()) applyTransform(true);
+  }, 120);
+  window.addEventListener('resize', onDebouncedResize);
+  window.addEventListener('orientationchange', onDebouncedResize);
+
+  return { open, close, isOpen, updateItems };
 }
 

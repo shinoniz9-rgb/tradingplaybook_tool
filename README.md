@@ -36,11 +36,12 @@ Hệ thống web **Offline-First** lưu trữ và ôn tập các thiết lập g
 
 - **Khởi động tức thì (Offline-First thật sự):** Đọc siêu dữ liệu từ **IndexedDB v2** (`meta` tách khỏi `images`) và hiển thị danh sách ngay lập tức, không còn chờ mạng. Tự động nâng cấp an toàn dữ liệu v1 cũ (vẫn giữ bản sao dự phòng v1 cho đến khi bạn tự dọn).
 - **Nén ảnh WebP & tạo Thumbnail tự động:** Mọi ảnh dán `Ctrl+V` hoặc chọn từ thư viện được nén tối đa `1600px` (WebP q=0.82, fallback JPEG) kèm thumbnail nhẹ `440px` giúp giảm 75–90% dung lượng và tránh giật/tràn RAM trên Safari iPhone.
-- **Đồng bộ đám mây thông minh (Delta Sync + Offline Outbox):**
-  - Chỉ đồng bộ metadata nhẹ + kênh SSE realtime trên `tradingplaybook/meta` (tương thích ngược hoàn toàn với `tradingplaybook/playbooks`).
-  - Hàng đợi `outbox` + `tombstones` + **Last-Write-Wins** (`updatedAt`) đảm bảo tạo/sửa/xóa khi mất mạng không bao giờ bị ghi đè hay mất dữ liệu khi kết nối lại.
-  - Chỉ tải ảnh độ phân giải cao khi mở xem chi tiết mẫu đó.
-  - Hỗ trợ nhập **Firebase Auth Token** cục bộ trong mục **Dữ liệu → Cài đặt Cloud & Bộ nhớ** (không lưu token vào Git).
+- **Đồng bộ đám mây thông minh (Delta Sync v2.1 + Offline Outbox):**
+  - Tách riêng `tradingplaybook/meta` (text thuần siêu nhẹ ~300B/mẫu) và `tradingplaybook/thumbs` (thumbnail tải lazy khi xem thẻ), tương thích ngược hoàn toàn với `tradingplaybook/playbooks`.
+  - SSE được khóa tuần tự qua `_serialQueue`, ghi `resetAt` trước khi xóa sạch Cloud, `outbox` có giới hạn retry + backoff, tự dọn `tombstones` > 180 ngày.
+  - Hỗ trợ chế độ **Chỉ xem (`?view=1`)** để chia sẻ link không hiện nút sửa/xóa (kèm hướng dẫn khóa Firebase Security Rules).
+  - Xin quyền **`navigator.storage.persist()`**, đồng bộ đa tab qua **`BroadcastChannel`**, nhắc sao lưu JSON mỗi 30 ngày.
+  - **Cặp khung Xu Hướng**: Khung 1 (Xu Hướng) hỗ trợ chọn **cặp khung thời gian** (ví dụ `1D - H4`, `H4 - H1`, `H1 - M30`) hoặc chọn 1 khung đơn (`—`).
 - **Trải nghiệm UI/UX mượt mà hơn:**
   - **Thư viện:** Mini-stats động (Tổng, Thắng/Thua/Hòa/Quan sát, **Winrate %**), tìm kiếm debounce, sắp xếp (Mới nhất / Cũ nhất / Tên / Kết quả), đặt lại lọc, nhớ vị trí cuộn, **Event Delegation**, `content-visibility: auto`.
   - **Xem chi tiết:** Nút **← Mẫu trước / Mẫu sau →** (kèm phím mũi tên `←`/`→`), **Nhân bản (Duplicate)**, hiển thị **R:R** & **Tag**. Trên iPhone dùng **CSS Scroll-Snap thuần + IntersectionObserver** (loại bỏ xung đột double-snap), 2 chế độ **Từng khung / Cuộn cả 4**, thanh tab sticky tính đúng tai thỏ (`safe-area-inset-top`).
